@@ -1,12 +1,96 @@
+use std::ops::Range;
+use std::sync::Arc;
+
 use arrow_array::{FixedSizeListArray, Int32Array, Int64Array};
 use arrow_schema::DataType;
-use clap::Parser;
+use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::stream::StreamExt;
-use object_store::ObjectStoreExt;
-use parquet::arrow::async_reader::{ParquetObjectReader, ParquetRecordBatchStreamBuilder};
-use serde::Deserialize;
+use futures::FutureExt;
+use object_store::path::Path;
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt};
+use parquet::arrow::arrow_reader::ArrowReaderOptions;
+use parquet::arrow::async_reader::{
+    AsyncFileReader, MetadataSuffixFetch, ParquetRecordBatchStreamBuilder,
+};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
 use tokio::runtime::Runtime;
+
 use crate::util;
+
+fn to_parquet_err(e: object_store::Error) -> ParquetError {
+    ParquetError::External(Box::new(e))
+}
+
+#[derive(Clone, Debug)]
+struct ObjectStoreReader {
+    store: Arc<dyn ObjectStore>,
+    path: Path,
+}
+
+impl ObjectStoreReader {
+    fn new(store: Arc<dyn ObjectStore>, path: Path) -> Self {
+        Self { store, path }
+    }
+}
+
+impl AsyncFileReader for ObjectStoreReader {
+    fn get_bytes(&mut self, range: Range<u64>) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        async move {
+            self.store
+                .get_range(&self.path, range)
+                .await
+                .map_err(to_parquet_err)
+        }
+            .boxed()
+    }
+
+    fn get_byte_ranges(
+        &mut self,
+        ranges: Vec<Range<u64>>,
+    ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+        async move {
+            self.store
+                .get_ranges(&self.path, &ranges)
+                .await
+                .map_err(to_parquet_err)
+        }
+            .boxed()
+    }
+
+    fn get_metadata<'a>(
+        &'a mut self,
+        options: Option<&'a ArrowReaderOptions>,
+    ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+        async move {
+            let metadata = ParquetMetaDataReader::new()
+                .with_arrow_reader_options(options)
+                .load_via_suffix_and_finish(self)
+                .await?;
+            Ok(Arc::new(metadata))
+        }
+            .boxed()
+    }
+}
+
+impl MetadataSuffixFetch for &mut ObjectStoreReader {
+    fn fetch_suffix(&mut self, suffix: usize) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+        let options = GetOptions {
+            range: Some(GetRange::Suffix(suffix as u64)),
+            ..Default::default()
+        };
+        async move {
+            let resp = self
+                .store
+                .get_opts(&self.path, options)
+                .await
+                .map_err(to_parquet_err)?;
+            resp.bytes().await.map_err(to_parquet_err)
+        }
+            .boxed()
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct RecommendedMovies {
@@ -133,8 +217,7 @@ pub async fn read_recommendation_files(
         let mut movies_data = vec![pad_value; num_users * num_movies];
 
         let (storage, path) = util::parse_uri(&movies_uri);
-        let meta = storage.head(&path).await.expect("Failed to get movies metadata");
-        let reader = ParquetObjectReader::new(storage, meta.location).with_file_size(meta.size);
+        let reader = ObjectStoreReader::new(storage, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
         let mut stream = builder.build().unwrap();
 
@@ -162,8 +245,7 @@ pub async fn read_recommendation_files(
         let mut timestamps_data = vec![ts_pad_value; num_users * num_movies];
 
         let (storage, path) = util::parse_uri(&timestamps_uri);
-        let meta = storage.head(&path).await.expect("Failed to get timestamps metadata");
-        let reader = ParquetObjectReader::new(storage, meta.location).with_file_size(meta.size);
+        let reader = ObjectStoreReader::new(storage, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
         let mut stream = builder.build().unwrap();
 
@@ -200,8 +282,7 @@ fn read_num_movies(movies_uri: &String) -> usize {
 
     rt.block_on(async {
         let (storage, path) = util::parse_uri(movies_uri);
-        let meta = storage.head(&path).await.expect("Failed to get movies metadata");
-        let reader = ParquetObjectReader::new(storage, meta.location).with_file_size(meta.size);
+        let reader = ObjectStoreReader::new(storage, path);
         let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
 
         let schema = builder.schema();

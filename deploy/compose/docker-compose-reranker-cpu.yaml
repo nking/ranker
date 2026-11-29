@@ -1,0 +1,32 @@
+# Stage-3 Listwise LLM Reranker hosted on OpenVINO Model Server (CPU, KServe/Triton v2 gRPC)
+## usage:
+##   docker compose --project-directory . -f deploy/compose/docker-compose-reranker-cpu.yaml up -d
+services:
+  ovms-reranker:
+    image: openvino/model_server:2026.4.1
+    container_name: triton-reranker-cpu
+    restart: unless-stopped
+    ports:
+      - "172.17.0.1:8530:8500" # KServe v2 gRPC port (compatible with Triton grpc_service.proto)
+      - "172.17.0.1:8531:8501" # REST API & Healthcheck port
+    volumes:
+      - ./src/test/resources/model_repositories/triton_models:/models:ro
+    command:
+      - --model_name=qwen-reranker
+      - --model_path=/models/qwen-reranker
+      - --port=8500
+      - --rest_port=8501
+      - --target_device=CPU
+      - --shape=auto
+      - --plugin_config={"PERFORMANCE_HINT":"LATENCY","INFERENCE_NUM_THREADS":"4"}
+      - --log_level=INFO
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8501/v2/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # Check readiness outside container:
+    # curl -i http://172.17.0.1:8531/v2/health/ready
+    # Check model metadata & tensor shapes:
+    # curl http://172.17.0.1:8531/v2/models/qwen-reranker

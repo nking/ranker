@@ -35,6 +35,7 @@ mod app_config_tests {
               "ranker_top_k": 20,
               "persisted_index_path": "./target/movie_embeddings_indexer",
               "query_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/query/",
+              "candidate_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/candidate/",
               "ranker_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/",
               "reranker_models_path": "../../../src/test/resources/model_repositories/triton_models/qwen-reranker/",
               "query_yaml_uri" : "../../../src/test/resources/prompts/query-v2.0.0.yaml",

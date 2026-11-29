@@ -3,7 +3,6 @@ use std::collections::{HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc};
 use arc_swap::{ArcSwap, Guard};
-use futures::TryFutureExt;
 use crate::model_client::{QueryModelClient, RankerModelClient, RerankerModelClient};
 use crate::embeddings_ann::Searcher;
 use crate::ranker_graph_builder::{build_enriched_padded_supergraph, JraphGraph};
@@ -119,7 +118,7 @@ impl Orchestrator {
     }
 
     pub fn get_query_models_path(&self) -> &str {
-        self.query_model.get_models_path().clone()
+        self.query_model.get_models_path()
     }
 
     /// Queries TensorFlow Serving for the latest available Query and Ranker model versions
@@ -666,7 +665,7 @@ impl Orchestrator {
         let user_reqs = req.into_inner();
         let n_users = user_reqs.user_ids.len();
 
-        if (query_movie_ids.len() != n_users) {
+        if query_movie_ids.len() != n_users {
             Status::invalid_argument("query_movie_ids.len() must match the numbe of queries in req");
         }
 
@@ -704,7 +703,7 @@ impl Orchestrator {
 
         let user_embed_len = ranker_metadata.embed_len;
         let mut i : usize = 0;
-        for (((chunk_users, chunk_timestamps), chunk_movies)) in user_reqs.user_ids
+        for ((chunk_users, chunk_timestamps), chunk_movies) in user_reqs.user_ids
             .chunks(ranker_batch_size)
             .zip(user_reqs.timestamps.chunks(ranker_batch_size))
             .zip(query_movie_ids.chunks(ranker_batch_size))
@@ -734,7 +733,7 @@ impl Orchestrator {
             // movie_ids is shape (n_users * num_candidates)
             // user_reprs shape is (n_users * out_features);
             // cand_reprs shape is (n_users * num_candidates * out_features);
-            let mut ranked_movies_and_reprs = self._make_ranker_diagnostic_request(
+            let ranked_movies_and_reprs = self._make_ranker_diagnostic_request(
                 chunk_users, chunk_timestamps,
                 &user_embeddings[i0..i1],
                 &candidate_ids,
