@@ -3,12 +3,19 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::BufReader;
 
+const DEFAULT_MODEL_NAME: &str = "qwen-reranker";
+const DEFAULT_INPUT_IDS_NAME: &str = "input_ids";
+const DEFAULT_ATTENTION_MASK_NAME: &str = "attention_mask";
+const DEFAULT_RANKER_EMBS_NAME: &str = "ranker_embs";
+const DEFAULT_OUTPUT_NAME: &str = "candidate_log_probs";
+const DEFAULT_EMB_PLACEHOLDER_TOKEN: &str = "<|vision_pad|>";
+
 /// Command-line arguments and environment variables
-#[derive(Parser, Debug, Deserialize, Clone, Default)]
+#[derive(Parser, Debug, Deserialize, Clone)]
+#[serde(default)]
 #[command(name = "recommender-grpc")]
 #[command(about = "gRPC Recommender Service Orchestrator", long_about = None)]
 pub struct RerankerModelMetadata {
-
     /*
     #[arg(long, env = "LORA_R")]
     pub lora_r: usize,
@@ -19,82 +26,109 @@ pub struct RerankerModelMetadata {
     #[arg(long, env = "WEIGHT_DECAY")]
     pub weight_decay: f32,
     */
-    #[arg(long, env = "MODEL_NAME", default_value = "qwen-reranker")]
+    #[arg(long, env = "MODEL_NAME", default_value = DEFAULT_MODEL_NAME)]
     pub model_name: String,
 
-    #[arg(long, env="INPUT_IDS_NAME", default_value="input-ids")]
+    #[arg(long, env = "INPUT_IDS_NAME", default_value = DEFAULT_INPUT_IDS_NAME)]
     pub input_ids_name: String,
 
-    #[arg(long, env="ATTENTION_MASK_NAME", default_value="attention-mask")]
+    #[arg(long, env = "ATTENTION_MASK_NAME", default_value = DEFAULT_ATTENTION_MASK_NAME)]
     pub attention_mask_name: String,
 
-    #[arg(long, env="RANKER_EMBS_NAME", default_value="ranker_embs")]
+    #[arg(long, env = "RANKER_EMBS_NAME", default_value = DEFAULT_RANKER_EMBS_NAME)]
     pub ranker_embs_name: String,
 
-    #[arg(long, env="OUTPUT_NAME", default_value="candidate_log_probs")]
+    #[arg(long, env = "OUTPUT_NAME", default_value = DEFAULT_OUTPUT_NAME)]
     pub output_name: String,
 
-    #[arg(long, env="EMB_PLACEHOLDER_TOKEN", default_value="<|vision_pad|>")]
+    #[arg(long, env = "EMB_PLACEHOLDER_TOKEN", default_value = DEFAULT_EMB_PLACEHOLDER_TOKEN)]
     pub emb_placeholder_token: String,
 
     #[arg(long, env = "NUM_CANDIDATES")]
-    pub num_candidates : usize,
+    pub num_candidates: usize,
 
     #[arg(long, env = "NUM_CATALOG_USERS")]
-    pub num_catalog_users : usize,
+    pub num_catalog_users: usize,
 
     #[arg(long, env = "NUM_CATALOG_MOVIES")]
-    pub num_catalog_movies : usize,
+    pub num_catalog_movies: usize,
 
     #[arg(long, env = "EVAL_TOP_K")]
-    pub eval_top_k : usize,
+    pub eval_top_k: usize,
 
     #[arg(long, env = "DISTILL_TEMPERATURE")]
-    pub distill_temperature : f32,
+    pub distill_temperature: f32,
 
     #[arg(long, env = "PER_DEVICE_TRAIN_BATCH_SIZE")]
-    pub per_device_train_batch_size : usize,
+    pub per_device_train_batch_size: usize,
 
     #[arg(long, env = "PER_DEVICE_EVAL_BATCH_SIZE")]
-    pub per_device_eval_batch_size : usize,
+    pub per_device_eval_batch_size: usize,
 
     #[arg(long, env = "GRADIENT_ACCUMULATION_STEPS")]
-    pub gradient_accumulation_steps : usize,
+    pub gradient_accumulation_steps: usize,
 
     #[arg(long, env = "NUM_PROCESSES")]
-    pub num_processes : usize,
+    pub num_processes: usize,
 
     #[arg(long, env = "EFFECTIVE_BATCH_SIZE")]
-    pub effective_batch_size : usize,
+    pub effective_batch_size: usize,
 
     #[arg(long, env = "NUM_TRAIN_SAMPLES")]
-    pub num_train_samples : usize,
+    pub num_train_samples: usize,
 
     #[arg(long, env = "NUM_EVAL_SAMPLES")]
-    pub num_eval_samples : usize,
+    pub num_eval_samples: usize,
 
     #[arg(long, env = "INCLUDE_RANKER_EMBEDDINGS")]
-    pub include_ranker_embeddings : bool,
+    pub include_ranker_embeddings: bool,
 
     #[arg(long, env = "RANKER_EMB_DIM")] // same as ranker out_features
-    pub ranker_emb_dim : usize,
+    pub ranker_emb_dim: usize,
 
     #[arg(long, env = "MAX_SEQ_TOKEN_LENGTH")]
-    pub max_seq_token_length : usize,
+    pub max_seq_token_length: usize,
 
     #[arg(long, env = "MAX_PROMPT_HISTORY")]
-    pub max_prompt_history : usize,
-
-    /// saved_model signature name
-    //#[arg(long, env = "SIGNATURE_NAME", default_value = "serving_default")]
-    //pub signature_name: String,
+    pub max_prompt_history: usize,
 
     /// git commit hash for code used to train the model
     #[arg(long, env = "GIT_COMMIT_HASH")]
-    pub git_commit_hash : String,
+    pub git_commit_hash: String,
 
     #[arg(long, env = "RERANKER_PACKAGE_VERSION")]
-    pub reranker_package_version : String
+    pub reranker_package_version: String,
+}
+
+impl Default for RerankerModelMetadata {
+    fn default() -> Self {
+        Self {
+            model_name: DEFAULT_MODEL_NAME.to_string(),
+            input_ids_name: DEFAULT_INPUT_IDS_NAME.to_string(),
+            attention_mask_name: DEFAULT_ATTENTION_MASK_NAME.to_string(),
+            ranker_embs_name: DEFAULT_RANKER_EMBS_NAME.to_string(),
+            output_name: DEFAULT_OUTPUT_NAME.to_string(),
+            emb_placeholder_token: DEFAULT_EMB_PLACEHOLDER_TOKEN.to_string(),
+            num_candidates: 0,
+            num_catalog_users: 0,
+            num_catalog_movies: 0,
+            eval_top_k: 0,
+            distill_temperature: 0.0,
+            per_device_train_batch_size: 0,
+            per_device_eval_batch_size: 0,
+            gradient_accumulation_steps: 0,
+            num_processes: 0,
+            effective_batch_size: 0,
+            num_train_samples: 0,
+            num_eval_samples: 0,
+            include_ranker_embeddings: false,
+            ranker_emb_dim: 0,
+            max_seq_token_length: 0,
+            max_prompt_history: 0,
+            git_commit_hash: String::new(),
+            reranker_package_version: String::new(),
+        }
+    }
 }
 
 impl RerankerModelMetadata {

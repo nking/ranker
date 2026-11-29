@@ -18,7 +18,7 @@ mod client_tests {
     use inference_engine::pb::{UsersRequest, MoviesRequest};
     use inference_engine::query_model_metadata::QueryModelMetadata;
     use inference_engine::ranker_model_metadata::RankerModelMetadata;
-    use inference_engine::recommended_movies::{build_recommended_movies};
+    use inference_engine::recommended_movies::{build_recommended_movies_async};
     use inference_engine::user_history::{build_user_history, UserHistory};
     use inference_engine::reranker_prompt_formatter::{from_movie_db_and_yaml_files};
     use reranker_prompt::reranker_prompt_formatter::FormattedBatch;
@@ -301,7 +301,8 @@ mod client_tests {
 
     }
 
-    #[tokio::test]
+    // rhw multi-thread is needed for polar
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_reranker_model_connection() -> Result<(), Box<dyn std::error::Error>> {
         let ver = 1;
         let version_option = Some(ver);
@@ -387,8 +388,12 @@ mod client_tests {
             build_user_history(&ratings_uris_disliked, max_history).await;
 
         let (movies_rec_uri, movies_rec_ts_uri) = get_recommended_movies_uris(q_ver);
-        let recommended_movies =
-            build_recommended_movies(metadata.num_catalog_users, &movies_rec_uri, &movies_rec_ts_uri);
+
+        let recommended_movies = build_recommended_movies_async(
+            metadata.num_catalog_users,
+            &movies_rec_uri,
+            &movies_rec_ts_uri,
+        ).await;
 
         let (query_yaml_path, passages_yaml_path) = client
             .get_prompt_yaml_paths(version_option)

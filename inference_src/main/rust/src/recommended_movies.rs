@@ -277,42 +277,42 @@ pub async fn read_recommendation_files(
     )
 }
 
-fn read_num_movies(movies_uri: &String) -> usize {
-    let rt = Runtime::new().unwrap();
+async fn read_num_movies(movies_uri: &str) -> usize {
+    let (storage, path) = util::parse_uri(movies_uri);
+    let reader = ObjectStoreReader::new(storage, path);
+    let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
 
-    rt.block_on(async {
-        let (storage, path) = util::parse_uri(movies_uri);
-        let reader = ObjectStoreReader::new(storage, path);
-        let builder = ParquetRecordBatchStreamBuilder::new(reader).await.unwrap();
+    let schema = builder.schema();
 
-        let schema = builder.schema();
-
-        match schema.field_with_name("movie_ids").unwrap().data_type() {
-            DataType::FixedSizeList(_inner_field, size) => *size as usize,
-            _ => panic!("Expected movie_ids to be a FixedSizeList schema! Check your PyArrow writer."),
-        }
-    })
+    match schema.field_with_name("movie_ids").unwrap().data_type() {
+        DataType::FixedSizeList(_inner_field, size) => *size as usize,
+        _ => panic!(
+            "Expected movie_ids to be a FixedSizeList schema! Check your PyArrow writer."
+        ),
+    }
 }
 
-pub fn build_recommended_movies(
+/// Async constructor — preferred when already inside a Tokio runtime
+/// (`#[tokio::test]`, `#[tokio::main]`, etc.).
+pub async fn build_recommended_movies_async(
     num_users: usize,
-    movie_rec_file_uri: &String,
-    movie_rec_ts_file_uri: &String,
+    movie_rec_file_uri: &str,
+    movie_rec_ts_file_uri: &str,
 ) -> RecommendedMovies {
     let pad_value: i32 = -1;
     let ts_pad_value: i64 = 2524608000; // year 2050
 
-    let num_movies = read_num_movies(movie_rec_file_uri);
-    let rt = Runtime::new().unwrap();
+    let num_movies = read_num_movies(movie_rec_file_uri).await;
 
-    let (movie_ids, timestamps) = rt.block_on(read_recommendation_files(
+    let (movie_ids, timestamps) = read_recommendation_files(
         movie_rec_file_uri,
         movie_rec_ts_file_uri,
         num_users,
         num_movies,
         pad_value,
         ts_pad_value,
-    ));
+    )
+        .await;
 
     RecommendedMovies {
         movie_ids,
@@ -320,5 +320,35 @@ pub fn build_recommended_movies(
         num_users,
         pad_value,
         ts_pad_value,
+    }
+}
+
+/// Synchronous wrapper for non-async callers.
+/// Safe even if invoked from inside a single-threaded Tokio runtime.
+pub fn build_recommended_movies(
+    num_users: usize,
+    movie_rec_file_uri: &str,
+    movie_rec_ts_file_uri: &str,
+) -> RecommendedMovies {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        let movies_uri = movie_rec_file_uri.to_string();
+        let ts_uri = movie_rec_ts_file_uri.to_string();
+        std::thread::spawn(move || {
+            let rt = Runtime::new().unwrap();
+            rt.block_on(build_recommended_movies_async(
+                num_users,
+                &movies_uri,
+                &ts_uri,
+            ))
+        })
+            .join()
+            .expect("build_recommended_movies worker thread panicked")
+    } else {
+        let rt = Runtime::new().unwrap();
+        rt.block_on(build_recommended_movies_async(
+            num_users,
+            movie_rec_file_uri,
+            movie_rec_ts_file_uri,
+        ))
     }
 }

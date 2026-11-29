@@ -85,7 +85,7 @@ impl Orchestrator {
             ranker_models_path, ranker_serving_is_batched).await;
 
         let reranker_client = RerankerModelClient::new(reranker_uri,
-            reranker_models_path).await;
+            reranker_models_path.clone()).await;
 
         // we want ANN to return 10x to 100x num_candidates so that scoring will reorder and produce num_candidates top results
         let ranker_ver = ranker_client.get_latest_model_version().await?;

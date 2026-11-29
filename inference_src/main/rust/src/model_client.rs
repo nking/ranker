@@ -634,8 +634,9 @@ impl RerankerModelClient {
             latest_ver,
             "training_hyperparameters.json",
         );
-        let reranker_metadata = RerankerModelMetadata::load_from_file(&reranker_metadata_uri)
-            .expect("Error while reading reranker metadata");
+        let metadata_str = reranker_metadata_uri.as_str();
+        let reranker_metadata = RerankerModelMetadata::load_from_file(
+            metadata_str).expect("Error while reading reranker metadata");
 
         let tokenizer = load_reranker_tokenizer(
             &reranker_models_path,
