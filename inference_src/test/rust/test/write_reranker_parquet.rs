@@ -33,7 +33,7 @@ struct Harness {
     r_ver: usize,
 }
 
-#[derive(PartialEq, Eq, Hash)]
+#[derive(PartialEq, Eq, Hash, Debug)]
 pub enum Split {
     Train,
     Val,
@@ -171,6 +171,8 @@ impl Harness {
                 .expect("build_recommended_movies blocking task panicked");
             recommendations = Some(recs);
         }
+
+        println!("build harness for split={:?}, use_full={}, inference={}", split, use_full, inference);
 
         Self {
             orchestrator,
@@ -560,6 +562,8 @@ mod write_reranker_parquet {
                 .zip(ratings.chunks(ranker_batch_size))
                 .enumerate()
         {
+            let n_chunk = chunk_users.len();
+
             let tonic_request: Request<UsersRequest> = harness
                 .orchestrator
                 .get_users_request(
@@ -587,7 +591,6 @@ mod write_reranker_parquet {
 
             assert_eq!(chunk_users, ranked_movies_and_repr.user_ids.as_slice());
 
-            let n_chunk = chunk_users.len();
             debug_assert_eq!(ranked_movies_and_repr.movie_ids.len(), n_chunk * ranker_top_k);
             debug_assert_eq!(ranked_movies_and_repr.scores.len(), n_chunk * ranker_top_k);
             debug_assert_eq!(

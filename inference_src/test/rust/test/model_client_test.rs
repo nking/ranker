@@ -492,7 +492,15 @@ mod client_tests {
             let mut candidate_embeddings_batch: Vec<f32> =
                 Vec::with_capacity(cur_batch_size * metadata.num_candidates * emb_dim);
 
-            for _ in 0..cur_batch_size {
+            for ii in 0..cur_batch_size {
+
+                // assert that each users candidate ids has the positive movie id at index 0
+                let ii0 = ii * metadata.num_candidates;
+                let ii1 = ii0 + metadata.num_candidates;
+                let cand0 = candidate_ids_batch[ii0];
+                let movie0 = movie_ids[i0 + ii];
+                assert_eq!(cand0, movie0);
+
                 candidate_scores_batch.push(100.0);
 
                 let user_emb: Vec<f32> = dist.sample_iter(&mut rng).take(emb_dim).collect();

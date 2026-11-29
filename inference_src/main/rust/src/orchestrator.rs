@@ -679,13 +679,17 @@ impl Orchestrator {
         let mut final_cand_reprs: Vec<f32> = Vec::with_capacity(n_users * num_candidates * out_features);
 
         let user_embed_len = ranker_metadata.embed_len;
-        let mut i : usize = 0;
-        for ((chunk_users, chunk_timestamps), chunk_movies) in user_reqs.user_ids
-            .chunks(ranker_batch_size)
-            .zip(user_reqs.timestamps.chunks(ranker_batch_size))
-            .zip(query_movie_ids.chunks(ranker_batch_size))
-        {
-            let n_users_i = chunk_users.len();
+
+        for (_i, start) in (0..n_users).step_by(ranker_batch_size).enumerate() {
+
+            let end = (start + ranker_batch_size).min(n_users);
+
+            let chunk_users = &user_reqs.user_ids[start..end];
+            let chunk_timestamps = &user_reqs.timestamps[start..end];
+            let chunk_movies = &query_movie_ids[start..end];
+            let chunk_embeddings = &user_embeddings[start * user_embed_len..end * user_embed_len];
+
+            let n_users_i = end - start;
 
             // get negatives
             let sampled_candidates  =
@@ -704,15 +708,13 @@ impl Orchestrator {
             // we let the downstream reranker shuffle their positions.
             let candidate_ids: Vec<i32> = sampled_candidates.candidate_ids.iter().flatten().copied().collect();
 
-            let i0 = i * user_embed_len;
-            let i1 = i0 + user_embed_len;
             // scores shape is    (n_users * num_candidates);
             // movie_ids is shape (n_users * num_candidates)
             // user_reprs shape is (n_users * out_features);
             // cand_reprs shape is (n_users * num_candidates * out_features);
             let ranked_movies_and_reprs = self._make_ranker_diagnostic_request(
                 chunk_users, chunk_timestamps,
-                &user_embeddings[i0..i1],
+                chunk_embeddings,
                 &candidate_ids,
                 ranker_model_version_choice.clone()).await?;
 
@@ -748,7 +750,6 @@ impl Orchestrator {
             final_user_reprs.extend_from_slice(&ranked_movies_and_reprs.user_reprs);
             final_cand_reprs.extend_from_slice(&top_cand_repr);
 
-            i += n_users_i;
         }
 
         Ok(Response::new( RankedMoviesAndRepr {
