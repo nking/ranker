@@ -225,36 +225,13 @@ impl Orchestrator {
         }
     }
 
-    pub fn get_ranker_batch_size(&self, ranker_model_version_choice: Option<VersionChoice>)
-    -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
-        /*
-        3 ways to block on the future self.get_or_fetch_ranker_metadata
-        (1) No Tokio Runtime Exists Yet (Dedicated Runtime)
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let ranker_metadata = rt.block_on(
-                self.get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            )?;
-            Ok(ranker_metadata.batch_size)
-         (2) Sync Code Called From an Async Context (Handle::current())
-            let handle = tokio::runtime::Handle::current();
-            let ranker_metadata = handle.block_on(
-                self.get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            )?;
-            Ok(ranker_metadata.batch_size)
-         (3) Unknown Context (futures::executor::block_on).  do not use if method relies on
-            Tokio's I/O reactor or timers (for example, if it only awaits a futures::lock::Mutex or an in-memory channel).
-            If it uses tokio::net, tokio::time, or tonic gRPC channels, user pattern (1) or (2)
-                let ranker_metadata = futures::executor::block_on(
-                    self.get_or_fetch_ranker_metadata(ranker_model_version_choice)
-                )?;
-                Ok(ranker_metadata.batch_size)
-         */
-        let handle = tokio::runtime::Handle::current();
-        let ranker_metadata = handle.block_on(
-            self.get_or_fetch_ranker_metadata(ranker_model_version_choice)
-        )?;
+    pub async fn get_ranker_batch_size(
+        &self,
+        ranker_model_version_choice: Option<VersionChoice>,
+    ) -> Result<usize, Box<dyn std::error::Error + Send + Sync>> {
+        let ranker_metadata = self
+            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
+            .await?;
         Ok(ranker_metadata.batch_size)
     }
 

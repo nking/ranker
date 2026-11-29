@@ -267,7 +267,7 @@ mod write_reranker_parquet {
 
         let ranker_batch_size = harness
             .orchestrator
-            .get_ranker_batch_size(ranker_model_version.clone())
+            .get_ranker_batch_size(ranker_model_version.clone()).await
             .expect("error while reading ranker metadata");
 
         let ratings_uri_str: &[&str] = &[&harness.ratings_positive_uri];
@@ -466,7 +466,7 @@ mod write_reranker_parquet {
 
         let ranker_batch_size = harness
             .orchestrator
-            .get_ranker_batch_size(ranker_model_version.clone())
+            .get_ranker_batch_size(ranker_model_version.clone()).await
             .expect("error while reading ranker metadata");
 
         let ratings_uri_str: &[&str] = &[&harness.ratings_positive_uri];

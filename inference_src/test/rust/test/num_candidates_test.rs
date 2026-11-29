@@ -62,7 +62,7 @@ impl TestHarness {
         let orchestrator = Orchestrator::new(
             query_uri,
             ranker_uri,
-            config.ranker_uri,
+            config.reranker_uri,
             config.query_models_path,
             config.ranker_models_path,
             config.reranker_models_path,
@@ -133,7 +133,7 @@ mod num_candidates_tests {
 
         let ranker_model_version_choice = Some(VersionChoice::Version(1));
         let ranker_batch_size = harness.orchestrator.get_ranker_batch_size(ranker_model_version_choice)
-            .expect("error while reading ranker metadata");
+            .await.expect("error while reading ranker metadata");
 
         let common_user_ids : HashSet<i32> = get_intersection_of_user_ids_tier_2(&harness.train_uri, &harness.val_uri,
             &harness.test_uri, &movie_tiers)?;
