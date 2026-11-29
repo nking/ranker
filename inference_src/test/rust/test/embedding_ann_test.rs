@@ -14,7 +14,7 @@ mod embedding_ann_tests {
     use usearch::ffi::Matches;
     use inference_engine::app_config::AppConfig;
     use inference_engine::embeddings_ann::Searcher;
-    use crate::embedding_ann_tests::helper::{get_embeddings_uris};
+    use crate::embedding_ann_tests::helper::{get_embeddings_uris, get_project_dir};
 
     #[tokio::test]
     async fn test_search() {
@@ -34,7 +34,10 @@ mod embedding_ann_tests {
         let q_ver = 1;
         let (_user_embeddings_uri, movie_embeddings_uri) = get_embeddings_uris(q_ver);
 
-        let persisted_index_path: std::path::PathBuf = PathBuf::from("./target/movie_embeddings_indexer");
+        let mut persisted_index_path : PathBuf = PathBuf::from(get_project_dir().expect("Error getting base project directory"));
+        persisted_index_path.push("inference_src/target");
+        assert!(persisted_index_path.exists());
+        persisted_index_path.push("movie_embeddings_indexer");
 
         let k = 100 * num_candidates;
 

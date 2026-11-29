@@ -33,7 +33,7 @@ mod app_config_tests {
               "movies_path": "../../../src/test/resources/data/movies.parquet",
               "ranker_n_local_devices": 1,
               "ranker_top_k": 20,
-              "persisted_index_path": "./target/movie_embeddings_indexer",
+              "persisted_index_path": "../..//target/movie_embeddings_indexer",
               "query_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/query/",
               "candidate_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/candidate/",
               "ranker_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/",

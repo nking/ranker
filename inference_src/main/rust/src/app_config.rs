@@ -56,7 +56,7 @@ pub struct AppConfig {
 
     // path to use for the ANN embeddings indexer persistence.  the directory of the file must
     // already exist and be writable by this app
-    #[arg(long, env = "PERSISTED_INDEX_PATH", default_value = "./target/movie_embeddings_indexer")]
+    #[arg(long, env = "PERSISTED_INDEX_PATH", default_value = "../../target/movie_embeddings_indexer")]
     pub persisted_index_path : PathBuf,
 
     // path to the users catalog file
