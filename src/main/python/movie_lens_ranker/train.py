@@ -280,17 +280,20 @@ def train_step(model: GraphRanker, padded_graph: jraph.GraphsTuple,
 
         if use_focal_loss:
             probs = jax.nn.softmax(safe_scores, axis=-1)
-            #shape (batch_size, 1)
+            # shape (batch_size, 1)
             target_probs = jnp.sum(probs * safe_labels_2d, axis=-1, keepdims=True)
             focal_base = jnp.clip(1.0 - target_probs, 0.0, 1.0)
+            # Stop gradient through focal weights so reweighting does not distort softmax gradients
             #shape (batch_size, 1)
-            focal_weights = jnp.power(focal_base, focal_loss_gamma)
+            focal_weights = jax.lax.stop_gradient(jnp.power(focal_base, focal_loss_gamma))
             #shape (batch_size, 1)
             combined_weights = combined_weights * jnp.where(row_valid, focal_weights, 0.0)
 
         if use_ipw:
             batch_target_ids = jnp.sum(cand_ids_2d * safe_labels_2d, axis=1) - movie_offset
-            safe_target_ids = jnp.clip(batch_target_ids, 0, movie_tiers.shape[0]).astype(jnp.int32)
+            safe_target_ids = jnp.clip(
+                batch_target_ids, 0, movie_tiers.shape[0] - 1
+            ).astype(jnp.int32)
             batch_target_tiers = movie_tiers[safe_target_ids]
             ipw_weights = normalized_weights[batch_target_tiers][:, None]
             #shape (batch_size, 1)
@@ -300,7 +303,10 @@ def train_step(model: GraphRanker, padded_graph: jraph.GraphsTuple,
             valid_count = jnp.maximum(jnp.sum(row_valid), 1.0)
             weight_sum = jnp.sum(combined_weights)
             weight_mean = (weight_sum / valid_count) + 1e-9
-            combined_weights = jnp.where(row_valid, combined_weights / weight_mean, 0.0)
+
+            combined_weights = jax.lax.stop_gradient(
+                jnp.where(row_valid, combined_weights / weight_mean, 0.0)
+            )
 
         # Manual Loss Reduction to prevent Rax edge-case scaling
         per_query_loss = rax.softmax_loss(
@@ -424,7 +430,7 @@ def eval_step(model: GraphRanker, padded_graph: jraph.GraphsTuple,
     # Multiplying and summing across the row isolates the target ID.
     batch_target_ids = jnp.sum(cand_ids_2d * labels_2d, axis=1) - movie_offset
 
-    safe_target_ids = jnp.clip(batch_target_ids, 0, movie_tiers.shape[0])
+    safe_target_ids = jnp.clip(batch_target_ids, 0, movie_tiers.shape[0] - 1).astype(jnp.int32)
     #in safe_target_ids, all non-target candidates map to index=0
     batch_target_tiers = movie_tiers[safe_target_ids]
 
@@ -922,7 +928,10 @@ def build_model_optimizer_and_dataloaders(config:dict, rngs:nnx.Rngs) -> Dict[st
         num_candidates=config['num_candidates'],
         num_epochs=config['num_epochs'],
         batch_size=config['batch_size'],
-        seed=config.get('seed', 0),)
+        seed=config.get('seed', 0),
+        train_type2_neg_ratio=config.get('train_type2_neg_ratio', 0.30),
+        train_type2_skip_top_k=config.get('train_type2_skip_top_k', 5)
+    )
     
     process_count = jax.process_count()
     num_records = train_dataloader._data_source.__len__()

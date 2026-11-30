@@ -1,4 +1,3 @@
-
 """
 main runner for the tuning, training, and testing of a Jax AI stack
 model with JaxAI stack dataloader under SPMD paradigm with multi-host, multi-process
@@ -114,48 +113,57 @@ def get_vizier_for_hpo_tier(hpo_tier:int, embed_in_dim:int, top_k:int) -> Dict[s
     # Safe range calculation: Ensures at least one valid value even if top_k >= 50
     #history_cand_range = list(range(100, 250, 50))#100, 150, 250
 
-    if hpo_tier==0:
-        return dict({
-            "num_layers" : 2,
-            "hidden_dim" : 64,
-            "num_heads" : 2,
-            "dropout_rate" : 0.15,
-            "learning_rate" : 1e-3,
-            "weight_decay" : 1e-3,
-            "out_dim" : embed_in_dim,
-            "edge_embed_dim" : 8,
-            "max_history" :100,
-            "num_candidates" : 100,
-            "mlp_hidden_dim" : 1.0,
-            "focal_loss_gamma" : 1.0})
-    elif hpo_tier==1:
-        return {
-            "num_layers" : 2,
-            "hidden_dim" : 96,
-            "num_heads" : 4,
-            "dropout_rate" : 0.18,
-            "learning_rate": 8e-4,
-            "weight_decay": 1e-3,
-            "out_dim": int(1.5*embed_in_dim),
-            "edge_embed_dim": 16,
-            "max_history" :100,
-            "num_candidates" : 100,
-            "mlp_hidden_dim": 1.5,
-            "focal_loss_gamma": 1.25}
-    else:
+    if hpo_tier == 0:
+        # current best model:
         return {
             "num_layers": 2,
-            "hidden_dim": 64,
+            "hidden_dim": 96,
             "num_heads": 4,
-            "dropout_rate": 0.22,
-            "learning_rate": 1.2e-3,
-            "weight_decay": 2e-3,
-            "out_dim": int(1.5*embed_in_dim),
-            "edge_embed_dim": 12,
-            "max_history" :100,
-            "num_candidates" : 100,
-            "mlp_hidden_dim": 1.0,
-            "focal_loss_gamma": 0.75}
+            "dropout_rate": 0.18,
+            "learning_rate": 8e-4,
+            "weight_decay": 1e-3,
+            "out_dim": int(1.5 * embed_in_dim),  # 24
+            "edge_embed_dim": 16,
+            "max_history": 100,
+            "num_candidates": 100,
+            "mlp_hidden_dim": 1.5,
+            "focal_loss_gamma": 1.25,
+            "temperature": 0.18,
+        }
+    elif hpo_tier == 1:
+        # Hypothesis A (Capacity + Lighter Reg): fixes Torso underfitting on real hard negatives
+        return {
+            "num_layers": 2,
+            "hidden_dim": 128,
+            "num_heads": 4,
+            "dropout_rate": 0.12,
+            "learning_rate": 6e-4,
+            "weight_decay": 5e-4,
+            "out_dim": int(1.5 * embed_in_dim),  # 24 (keeps Stage-3 Qwen input shape intact)
+            "edge_embed_dim": 24,
+            "max_history": 100,
+            "num_candidates": 100,
+            "mlp_hidden_dim": 2.0,
+            "focal_loss_gamma": 1.0,
+            "temperature": 0.18,
+        }
+    else:
+        # Hypothesis B (Anti-False-Negative Calibration): eases IPW x Focal x Temp amplification on Tail
+        return {
+            "num_layers": 2,
+            "hidden_dim": 96,
+            "num_heads": 4,
+            "dropout_rate": 0.15,
+            "learning_rate": 8e-4,
+            "weight_decay": 1.5e-3,
+            "out_dim": int(1.5 * embed_in_dim),  # 24
+            "edge_embed_dim": 16,
+            "max_history": 100,
+            "num_candidates": 100,
+            "mlp_hidden_dim": 1.5,
+            "focal_loss_gamma": 0.5,
+            "temperature": 0.24,
+        }
 
 def _get_vizier_study_config(top_k:int=20, use_batching_alg:bool=False, embed_in_dim:int=32):
     """
@@ -183,7 +191,10 @@ def _get_vizier_study_config(top_k:int=20, use_batching_alg:bool=False, embed_in
     root.add_discrete_param("use_focal_loss", feasible_values=[1])
     root.add_discrete_param("use_ipw", feasible_values=[1])
 
-    root.add_discrete_param("temperature", feasible_values=[0.18])
+    root.add_discrete_param("train_type2_neg_ratio", feasible_values=[0.30])
+    root.add_discrete_param("train_type2_skip_top_k", feasible_values=[5])
+
+    #root.add_discrete_param("temperature", feasible_values=[0.18])
     #feasible_values=[0.07, 0.1, 0.25, 0.5])
     root.add_categorical_param("tier_weights", feasible_values=["[0.27,0.35,0.38]"])
 
@@ -474,11 +485,15 @@ def run_tune(config):
         trial_id = trial_ids[i]
         if worker_rank == 0:
             trial_suggestion = suggested_trials[i]
-            hparams = {k: v for k, v in trial_suggestion.parameters.items()}
+            hparams = extract_correct_vizier_param_types_dict(trial_suggestion.parameters)
             if "hpo_tier" in hparams:
-                hparams2 = get_vizier_for_hpo_tier(hparams["hpo_tier"], embed_in_dim=embed_len, top_k=config['top_k'])
+                hparams2 = get_vizier_for_hpo_tier(
+                    hparams["hpo_tier"],
+                    embed_in_dim=embed_len,
+                    top_k=config["top_k"],
+                )
                 hparams.update(hparams2)
-            logging.info(f'suggested hparams: {hparams}')
+            logging.info(f"suggested hparams: {hparams}")
 
         # broadcast hparams so all workers share identical configurations
         hparams = sync_hyperparams(hparams)

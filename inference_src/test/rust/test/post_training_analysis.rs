@@ -243,7 +243,7 @@ mod post_training_analysis {
 
         //NOTE:  edit these for the models to analyze
         let q_ver: usize = 1;
-        let r_ver: usize = 1;
+        let r_ver: usize = 2;
 
         let query_model_version = Some(VersionChoice::Version(q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(r_ver as i64));
@@ -264,27 +264,46 @@ mod post_training_analysis {
         );
         let _ = recreate_directory(parquet_output_dir.as_str())?;
 
+        // In `test_analysis()`, right before calling `calc_metrics_at_k`:
+        // Explicit Stage-2 cutoff for the @100 -> @20 funnel (independent of serving `ranker_top_k`)
+        let eval_top_k: usize = 20;
 
         // calculate @k metrics for retrieval and ranking for given model versions
-        let _ = calc_metrics_at_k(&harness, query_model_version.clone(), ranker_model_version.clone(),
-            &summary_output_dir, &parquet_output_dir).await;
+        let _ = calc_metrics_at_k(&harness,
+            query_model_version.clone(), ranker_model_version.clone(),
+            eval_top_k,
+            &summary_output_dir, &parquet_output_dir).await?;
+
+        println!("wrote to:\n{}\n{}", &summary_output_dir, &parquet_output_dir);
 
         Ok(())
         // harness destructs when goes out of scope when method frame is done
     }
 
-    async fn calc_metrics_at_k(harness: &TestHarness, query_model_version:Option<VersionChoice>,
-        ranker_model_version:Option<VersionChoice>, summary_output_dir: &str, parquet_output_dir: &str)
-        ->  Result<(), Box<dyn std::error::Error + Send + Sync>> {
-
-        let ranker_metadata = harness.orchestrator.get_or_fetch_ranker_metadata(
-            ranker_model_version.clone()
-        ).await.expect("error fetching ranker metadata");
+    async fn calc_metrics_at_k(
+        harness: &TestHarness,
+        query_model_version: Option<VersionChoice>,
+        ranker_model_version: Option<VersionChoice>,
+        eval_top_k: usize,
+        summary_output_dir: &str,
+        parquet_output_dir: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let ranker_metadata = harness
+            .orchestrator
+            .get_or_fetch_ranker_metadata(ranker_model_version.clone())
+            .await
+            .expect("error fetching ranker metadata");
         let ranker_batch_size = ranker_metadata.batch_size;
         let num_candidates = ranker_metadata.num_candidates;
 
-        // calculate top_k=20 for retrieval then ranker
-        let top_k = harness.orchestrator.ranker_top_k;
+        // Enforce a true funnel (e.g., 100 -> 20) instead of inheriting ranker_top_k == 100
+        let top_k = eval_top_k;
+        assert!(
+            top_k > 0 && top_k < num_candidates,
+            "Funnel analysis requires 0 < eval_top_k ({}) < num_candidates ({})",
+            top_k,
+            num_candidates
+        );
         let embed_len = ranker_metadata.embed_len;
 
         // calc retrieval metrics @20 and ranker metrics @20
@@ -343,12 +362,11 @@ mod post_training_analysis {
 
         let n_users = user_ids.len();
 
-        let mut ranker_movie_ids: Vec<i32> = Vec::with_capacity(candidate_movie_ids.len());
+        let mut ranker_movie_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
 
         // put through ranker
         // a request should be batch_size
         for i0 in (0..n_users).step_by(ranker_batch_size) {
-
             let i1 = std::cmp::min(i0 + ranker_batch_size, n_users);
 
             //println!("about to rank movie_ids for users: {}-{}", i0, i1);
@@ -380,7 +398,7 @@ mod post_training_analysis {
 
             ranker_movie_ids.extend(top_movie_ids);
         }
-
+        assert_eq!(ranker_movie_ids.len(), n_users * top_k);
         // =======================================================================================
         // ======= at this point we have all the retrievals and ranked movie ids for all test users ======
 
@@ -1211,77 +1229,87 @@ mod post_training_analysis {
 
     async fn contextual_hubness(
         harness: &TestHarness,
-        query_model_version:Option<VersionChoice>,
-        ranker_model_version:Option<VersionChoice>,
+        query_model_version: Option<VersionChoice>,
+        ranker_model_version: Option<VersionChoice>,
         ranker_metadata: &Arc<RankerModelMetadata>,
         _num_candidates: usize,
-        _top_k: usize,
+        top_k: usize,
         user_ids: &[i32],
         timestamps: &[i64],
         parquet_output_dir: &str,
-        summary_output_dir: &str) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
-
+        summary_output_dir: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
         let n_users = user_ids.len();
         let mut agg_res: HashMap<String, f64> = HashMap::new();
         let mut conclusions: Vec<String> = Vec::new();
 
-        // Execute the Diagnostic gRPC Request
-        let tonic_req: Request<UsersRequest> = harness.orchestrator.get_users_request(
-            &user_ids,
-            &timestamps,
-            query_model_version.clone(),
-            ranker_model_version.clone()
-        ).await?;
+        // Execute the Diagnostic gRPC Request explicitly capped to `top_k`
+        let tonic_req: Request<UsersRequest> = harness
+            .orchestrator
+            .get_users_request(
+                user_ids,
+                timestamps,
+                query_model_version.clone(),
+                ranker_model_version.clone(),
+            )
+            .await?;
 
-        // returns harness.orchestrator.top_k results:
-        let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> =
-            harness.orchestrator.predict_diagnostic(tonic_req).await;
+        let mut users_request = tonic_req.into_inner();
+        users_request.k = Some(top_k as u32);
+
+        let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> = harness
+            .orchestrator
+            .predict_diagnostic(Request::new(users_request))
+            .await;
 
         let response_inner = results?.into_inner();
 
-        //  `k` (top_k) items per user
         let returned_k = response_inner.k as usize;
+        let eval_k = top_k.min(returned_k);
+        assert!(eval_k > 0, "contextual_hubness requires eval_k > 0");
+
         let out_features = ranker_metadata.out_features;
-        let tag = format!("ranker_contextual_k_{}", returned_k);
+        let tag = format!("ranker_contextual_k_{}", eval_k);
 
         assert_eq!(response_inner.user_reprs.len(), out_features * n_users);
-        assert_eq!(response_inner.cand_reprs.len(), out_features * n_users * returned_k,
-           "out_features={}, n_users={}, returned_k={}", out_features, n_users, returned_k);
+        assert_eq!(
+            response_inner.cand_reprs.len(),
+            out_features * n_users * returned_k,
+            "out_features={}, n_users={}, returned_k={}",
+            out_features,
+            n_users,
+            returned_k
+        );
+        assert_eq!(response_inner.movie_ids.len(), n_users * returned_k);
 
-        // =================================================================
-        // CALCULATE CONTEXTUAL GEOMETRIC RISK (Anisotropy / Oversmoothing)
-        // Compare the extracted user representation to the actual candidates
-        // evaluated in their specific multi-hop sub-graph.
-        // =================================================================
-
-        let mut similarities = Vec::with_capacity(n_users * returned_k);
+        // Slice the top `eval_k` ranked candidates per user (handles both k=20 and k=100 responses)
+        let mut similarities = Vec::with_capacity(n_users * eval_k);
+        let mut sliced_movie_ids = Vec::with_capacity(n_users * eval_k);
 
         for u in 0..n_users {
             let u_start = u * out_features;
-            // user_reprs shape is (n_users * out_features)
-            // cand_reprs shape is (n_users * out_features * top_k)
-            let user_vec = &response_inner.user_reprs[u_start .. (u_start + out_features)];
+            let user_vec = &response_inner.user_reprs[u_start..(u_start + out_features)];
 
-            let i0 = u_start * returned_k;
-            //extract each out_features slice starting from i0
-            for c in 0..returned_k {
-                let c_start = i0 + (out_features * c);
-                let cand_vec = &response_inner.cand_reprs[c_start .. (c_start + out_features)];
-
-                let sim = cosine_similarity(user_vec, cand_vec);
-                similarities.push(sim as f64);
+            let cand_base = u * returned_k;
+            for c in 0..eval_k {
+                let c_start = (cand_base + c) * out_features;
+                let cand_vec = &response_inner.cand_reprs[c_start..(c_start + out_features)];
+                similarities.push(cosine_similarity(user_vec, cand_vec) as f64);
+                sliced_movie_ids.push(response_inner.movie_ids[cand_base + c]);
             }
         }
 
-        let repeated_users: Vec<i32> = user_ids.iter()
-            .flat_map(|&u| std::iter::repeat(u).take(returned_k))
+        let repeated_users: Vec<i32> = user_ids
+            .iter()
+            .flat_map(|&u| std::iter::repeat(u).take(eval_k))
             .collect();
 
         let base_df = df!(
             "user_id" => repeated_users,
-            "movie_id" => response_inner.movie_ids,
+            "movie_id" => sliced_movie_ids,
             "similarity_to_user" => similarities
-        )?.lazy();
+        )?
+            .lazy();
 
         // =================================================================
         // ITEM-LEVEL CONTEXTUAL HUBNESS
@@ -1306,7 +1334,8 @@ mod post_training_analysis {
             .collect()?;
 
         // Export Item-Level Contextual Stats to Parquet
-        let item_parquet_path = Path::new(parquet_output_dir).join(format!("contextual_hubness_item_stats_k_{}_{}.parquet", returned_k, tag));
+        let item_parquet_path = Path::new(parquet_output_dir)
+            .join(format!("contextual_hubness_item_stats_k_{}_{}.parquet", eval_k, tag));
         let mut file1 = File::create(&item_parquet_path)?;
         ParquetWriter::new(&mut file1).finish(&mut full_item_df)?;
 
@@ -1337,7 +1366,8 @@ mod post_training_analysis {
             .collect()?;
 
         // Export User-Level Contextual Stats to Parquet
-        let user_parquet_path = Path::new(parquet_output_dir).join(format!("contextual_hubness_user_stats_k_{}_{}.parquet", returned_k, tag));
+        let user_parquet_path = Path::new(parquet_output_dir)
+            .join(format!("contextual_hubness_user_stats_k_{}_{}.parquet", eval_k, tag));
         let mut file2 = File::create(&user_parquet_path)?;
         ParquetWriter::new(&mut file2).finish(&mut user_hub_df)?;
 
@@ -1389,7 +1419,7 @@ mod post_training_analysis {
             "automated_conclusions": conclusions
         });
 
-        let summary_path = Path::new(summary_output_dir).join(format!("contextual_hubness_k_{}.json", returned_k));
+        let summary_path = Path::new(summary_output_dir).join(format!("contextual_hubness_k_{}.json", eval_k));
         let summary_file = File::create(&summary_path)?;
         serde_json::to_writer_pretty(summary_file, &summary_payload)?;
 
@@ -1965,19 +1995,26 @@ mod post_training_analysis {
         // =================================================================
         // INTER-LIST DIVERSITY (Personalization)
         // =================================================================
+        // =================================================================
+        // INTER-LIST DIVERSITY (Personalization)
+        // =================================================================
         println!("Calculating Inter-list diversity (Statistically Sampled)...");
 
-        // OPTIMIZATION: Cap the inner loop to ~300 comparisons to prevent O(N^2) lockup.
-        //    in test positives there are 48_285 ratings for 5096 unique users.
-        let max_samples = 1_000;//300;
+        let max_samples = 1_000;
         let step = (n_users / max_samples).max(1);
-        // inter-list is calculated for each user, but the comparison is to only max_samples now instead o
+
+        // Sort indices by user_id before stepping so identical slates always compare
+        // against the exact same reference users across runs.
+        let mut sorted_user_order: Vec<usize> = (0..n_users).collect();
+        sorted_user_order.sort_unstable_by_key(|&idx| user_ids[idx]);
+        let sample_indices: Vec<usize> = sorted_user_order.into_iter().step_by(step).collect();
 
         let interlist_diversity_scores: Vec<f64> = slates.par_iter().map(|slate_a| {
             let mut total_jaccard = 0.0;
             let mut valid_comparisons = 0.0;
 
-            for slate_b in slates.iter().step_by(step) {
+            for &b_idx in &sample_indices {
+                let slate_b = &slates[b_idx];
                 let mut i = 0;
                 let mut j = 0;
                 let mut intersection = 0;
@@ -2833,7 +2870,15 @@ mod post_training_analysis {
         // =================================================================
         // 3. RANKER CHURN CORRELATION
         // =================================================================
-        let overlap = extract(rank_agreement, "metrics", &format!("mean_overlap_at_{}", top_k));
+        // =================================================================
+        // 3. RANKER CHURN CORRELATION
+        // =================================================================
+        // `rank_agreement` has top-level `"metrics"`, not nested `tag -> "metrics"`
+        let overlap = rank_agreement
+            .get("metrics")
+            .and_then(|m| m.get(&format!("mean_overlap_at_{}", top_k)))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
 
         if overlap > 0.0 && ndcg_lift < 0.0 {
             conclusions.push(format!(

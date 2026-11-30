@@ -19,25 +19,35 @@ class HardNegativeSamplingTransform(pgrain.RandomMapTransform):
     """
 
     def __init__(
-        self,
-        history_lookup: UserHistory,
-        history_lookup_disliked: UserHistory,
-        all_movie_ids: Union[List[int], np.ndarray],
-        recommendations: RecommendedMovies,
-        num_candidates: int = 20,
-        strategy: str = "mixed_hard",
+            self,
+            history_lookup: UserHistory,
+            history_lookup_disliked: UserHistory,
+            all_movie_ids: Union[List[int], np.ndarray],
+            recommendations: RecommendedMovies,
+            num_candidates: int = 20,
+            strategy: str = "mixed_hard",
+            type1_ratio: float = 0.15, #default should be same in data_loading.py
+            type2_ratio: float = 0.55, #default should be same in data_loading.py
+            type3_ratio: float = 0.15, #default should be same in data_loading.py
+            type2_skip_top_k: int = 0,
     ):
+        if type1_ratio + type2_ratio + type3_ratio > 1.0 + 1e-6:
+            raise ValueError(
+                f"Negative ratios must sum to <= 1.0, got "
+                f"{type1_ratio + type2_ratio + type3_ratio:.3f}"
+            )
         self.history_lookup = history_lookup
         self.history_lookup_disliked = history_lookup_disliked
         self.all_movie_ids = np.asarray(all_movie_ids, dtype=np.int32)
         self.recommendations = recommendations
         self.num_candidates = num_candidates
         self.strategy = strategy
+        self.type2_skip_top_k = max(0, int(type2_skip_top_k))
 
         n_negs = max(1, num_candidates - 1)
-        self.num_1_negatives = round(n_negs * 0.15)
-        self.num_2_negatives = round(n_negs * 0.55)
-        self.num_3_negatives = round(n_negs * 0.15)
+        self.num_1_negatives = round(n_negs * type1_ratio)
+        self.num_2_negatives = round(n_negs * type2_ratio)
+        self.num_3_negatives = round(n_negs * type3_ratio)
 
         self.pad_value = self.history_lookup.pad_value
         if self.history_lookup_disliked.pad_value != self.pad_value:
@@ -131,13 +141,17 @@ class HardNegativeSamplingTransform(pgrain.RandomMapTransform):
                     user_id=user_ids
                 )
             )
+            fetch_k = min(
+                max(n_negs * 2, 20) + self.type2_skip_top_k,
+                self.recommendations.row_length,
+                )
             unseen_recommendations = self.recommendations.get_unseen_movies(
                 user_id=user_ids,
                 timestamp=timestamps,
-                latest_unseen_k=min(
-                    max(n_negs * 2, 20), self.recommendations.row_length
-                ),
+                latest_unseen_k=fetch_k,
             )
+            if self.type2_skip_top_k > 0 and unseen_recommendations.shape[1] > self.type2_skip_top_k:
+                unseen_recommendations = unseen_recommendations[:, self.type2_skip_top_k:]
 
             # Type 1: "hard negatives" = recommended intersect user's disliked (< timestamp)
             type_1_neg = row_wise_intersect(

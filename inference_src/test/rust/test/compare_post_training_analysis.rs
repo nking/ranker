@@ -1126,15 +1126,76 @@ impl DimensionAccumulator {
     }
 }
 
+fn detect_funnel_ks(parquet_stats: &BTreeMap<String, ParquetFileComparison>) -> (usize, usize) {
+    let mut ranker_ks = Vec::new();
+    let mut retrieval_ks = Vec::new();
+
+    for fname in parquet_stats.keys() {
+        if let Some(rest) = fname.strip_prefix("stratified_metrics_top_") {
+            if let Some((k_str, tail)) = rest.split_once('_') {
+                if let Ok(k) = k_str.parse::<usize>() {
+                    if tail == format!("ranker_{}.parquet", k) {
+                        ranker_ks.push(k);
+                    } else if tail == format!("retrieval_ann_{}.parquet", k) {
+                        retrieval_ks.push(k);
+                    }
+                }
+            }
+        }
+    }
+
+    ranker_ks.sort_unstable();
+    retrieval_ks.sort_unstable();
+
+    let ranker_k = if ranker_ks.contains(&20) {
+        20
+    } else {
+        ranker_ks.first().copied().unwrap_or(20)
+    };
+    let retrieval_k = if retrieval_ks.contains(&100) {
+        100
+    } else {
+        retrieval_ks.last().copied().unwrap_or(100)
+    };
+
+    if ranker_k == retrieval_k {
+        eprintln!(
+            "[Compare] WARNING: Detected ranker_k == retrieval_k == {}. Re-run post_training_analysis with eval_top_k=20 for a @{} -> @20 funnel.",
+            ranker_k, retrieval_k
+        );
+    }
+
+    (retrieval_k, ranker_k)
+}
+
 fn evaluate_business_value_scorecard(
     label_a: &str,
     label_b: &str,
     parquet_stats: &BTreeMap<String, ParquetFileComparison>,
     summary_diffs: &BTreeMap<String, Value>,
 ) -> (Vec<BusinessDimensionSummary>, BTreeMap<String, String>, Vec<String>) {
-    // -------------------------------------------------------------------------
-    // 1. Top-K Slate Conversion & Immediate Engagement (CTR & Session Velocity)
-    // -------------------------------------------------------------------------
+    let (ret_k, rnk_k) = detect_funnel_ks(parquet_stats);
+
+    let rnk_tag = format!("ranker_{}", rnk_k);
+    let rnk_lbl = format!("Ranker@{}", rnk_k);
+    let ret_full_lbl = format!("Retriever@{}", ret_k);
+    let ret_cut_lbl = format!("Retriever@{}", rnk_k);
+
+    let f_rnk_strat = format!("stratified_metrics_top_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_ret_full = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
+    let f_ret_cut = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", rnk_k, rnk_k);
+    let f_pop_rnk = format!("popularity_bias_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_div_rnk = format!("diversity_metrics_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_div_ret = format!("diversity_metrics_k_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
+    let f_csm_rnk = format!("stratified_metrics_top_{}_ranker_{}_cold_start_movies.parquet", rnk_k, rnk_k);
+    let f_csm_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_movies.parquet", ret_k, ret_k);
+    let f_csu_rnk = format!("stratified_metrics_top_{}_ranker_{}_cold_start_users.parquet", rnk_k, rnk_k);
+    let f_csu_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_users.parquet", ret_k, ret_k);
+    let f_ctx_u = format!("contextual_hubness_user_stats_k_{}_ranker_contextual_k_{}.parquet", rnk_k, rnk_k);
+    let f_hub_u = format!("hubness_user_stats_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_ctx_json = format!("contextual_hubness_k_{}.json", rnk_k);
+
+    // 1. Top-K Slate Conversion & Immediate Engagement
     let mut dim_conversion = DimensionAccumulator::new(
         "top_k_conversion_and_engagement",
         "Top-K Slate Conversion & Immediate User Engagement",
@@ -1146,38 +1207,36 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(rnk) = parquet_stats.get("stratified_metrics_top_20_ranker_20.parquet") {
+    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
         if let Some(st) = rnk.global.get("ndcg_global") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Global NDCG@20", st, 1.5, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("rr_global") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Global MRR@20", st, 1.5, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global MRR@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("precision_global") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Global Precision@20", st, 1.2, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global Precision@{}", rnk_k), st, 1.2, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("recall_global") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Global Recall@20", st, 1.2, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global Recall@{}", rnk_k), st, 1.2, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("ndcg_tier_0") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Head Movie (Tier 0) NDCG@20", st, 1.0, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Head Movie (Tier 0) NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("recall_tier_0") {
-            dim_conversion.eval_parquet_stat("Ranker@20", "Head Movie (Tier 0) Recall@20", st, 1.0, label_a, label_b);
+            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Head Movie (Tier 0) Recall@{}", rnk_k), st, 1.0, label_a, label_b);
         }
         if let Some(u0) = rnk.by_tier.get("user_tier_0") {
             if let Some(st) = u0.get("ndcg_global") {
-                dim_conversion.eval_parquet_stat("Ranker@20 Power Users (Tier 0)", "NDCG@20", st, 1.0, label_a, label_b);
+                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
             }
             if let Some(st) = u0.get("rr_global") {
-                dim_conversion.eval_parquet_stat("Ranker@20 Power Users (Tier 0)", "MRR@20", st, 1.0, label_a, label_b);
+                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
             }
         }
     }
 
-    // -------------------------------------------------------------------------
     // 2. Stage-1 Candidate Funnel Breadth & Recall Ceiling
-    // -------------------------------------------------------------------------
     let mut dim_funnel = DimensionAccumulator::new(
         "stage1_candidate_funnel_recall",
         "Stage-1 ANN Candidate Funnel Breadth & Recall Ceiling",
@@ -1188,32 +1247,32 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(ret100) = parquet_stats.get("stratified_metrics_top_100_retrieval_ann_100.parquet") {
+    if let Some(ret100) = parquet_stats.get(&f_ret_full) {
         if let Some(st) = ret100.global.get("recall_global") {
-            dim_funnel.eval_parquet_stat("Retriever@100", "Global Recall@100", st, 1.5, label_a, label_b);
+            dim_funnel.eval_parquet_stat(&ret_full_lbl, &format!("Global Recall@{}", ret_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = ret100.global.get("ndcg_global") {
-            dim_funnel.eval_parquet_stat("Retriever@100", "Global NDCG@100", st, 1.2, label_a, label_b);
+            dim_funnel.eval_parquet_stat(&ret_full_lbl, &format!("Global NDCG@{}", ret_k), st, 1.2, label_a, label_b);
         }
         if let Some(st) = ret100.global.get("rr_global") {
-            dim_funnel.eval_parquet_stat("Retriever@100", "Global MRR@100", st, 1.0, label_a, label_b);
+            dim_funnel.eval_parquet_stat(&ret_full_lbl, &format!("Global MRR@{}", ret_k), st, 1.0, label_a, label_b);
         }
         if let Some(st) = ret100.global.get("recall_tier_2") {
-            dim_funnel.eval_parquet_stat("Retriever@100", "Long-Tail Movie (Tier 2) Recall@100", st, 1.0, label_a, label_b);
+            dim_funnel.eval_parquet_stat(&ret_full_lbl, &format!("Long-Tail Movie (Tier 2) Recall@{}", ret_k), st, 1.0, label_a, label_b);
         }
     }
-    if let Some(ret20) = parquet_stats.get("stratified_metrics_top_20_retrieval_ann_20.parquet") {
-        if let Some(st) = ret20.global.get("recall_global") {
-            dim_funnel.eval_parquet_stat("Retriever@20", "Global Recall@20", st, 1.0, label_a, label_b);
-        }
-        if let Some(st) = ret20.global.get("ndcg_global") {
-            dim_funnel.eval_parquet_stat("Retriever@20", "Global NDCG@20", st, 1.0, label_a, label_b);
+    if rnk_k != ret_k {
+        if let Some(ret20) = parquet_stats.get(&f_ret_cut) {
+            if let Some(st) = ret20.global.get("recall_global") {
+                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global Recall@{}", rnk_k), st, 1.0, label_a, label_b);
+            }
+            if let Some(st) = ret20.global.get("ndcg_global") {
+                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
+            }
         }
     }
 
-    // -------------------------------------------------------------------------
     // 3. Long-Tail Catalog Discovery, Inventory Utilization & Supplier Fairness
-    // -------------------------------------------------------------------------
     let mut dim_long_tail = DimensionAccumulator::new(
         "long_tail_discovery_and_catalog_equity",
         "Long-Tail Catalog Discovery, Inventory Utilization & Supplier Fairness",
@@ -1225,68 +1284,42 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(rnk) = parquet_stats.get("stratified_metrics_top_20_ranker_20.parquet") {
+    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
         if let Some(st) = rnk.global.get("ndcg_tier_2") {
-            dim_long_tail.eval_parquet_stat("Ranker@20", "Long-Tail Movie (Tier 2) NDCG@20", st, 1.5, label_a, label_b);
+            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Long-Tail Movie (Tier 2) NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("recall_tier_2") {
-            dim_long_tail.eval_parquet_stat("Ranker@20", "Long-Tail Movie (Tier 2) Recall@20", st, 1.5, label_a, label_b);
+            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Long-Tail Movie (Tier 2) Recall@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("ndcg_tier_1") {
-            dim_long_tail.eval_parquet_stat("Ranker@20", "Torso Movie (Tier 1) NDCG@20", st, 1.2, label_a, label_b);
+            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Torso Movie (Tier 1) NDCG@{}", rnk_k), st, 1.2, label_a, label_b);
         }
         if let Some(st) = rnk.global.get("recall_tier_1") {
-            dim_long_tail.eval_parquet_stat("Ranker@20", "Torso Movie (Tier 1) Recall@20", st, 1.2, label_a, label_b);
+            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Torso Movie (Tier 1) Recall@{}", rnk_k), st, 1.2, label_a, label_b);
         }
     }
-    if let Some(pop) = parquet_stats.get("popularity_bias_k_20_ranker_20.parquet") {
+    if let Some(pop) = parquet_stats.get(&f_pop_rnk) {
         if let Some(st) = pop.global.get("pop_bias_delta") {
-            dim_long_tail.eval_parquet_stat("Ranker@20", "Popularity Bias Delta (Lower=Less Bias)", st, 1.0, label_a, label_b);
+            dim_long_tail.eval_parquet_stat(&rnk_lbl, "Popularity Bias Delta (Lower=Less Bias)", st, 1.0, label_a, label_b);
         }
     }
     dim_long_tail.eval_summary_scalar(
-        "Ranker@20",
-        "Full Catalog Coverage@20",
-        summary_diffs,
-        "coverage.json",
-        "ranker_20",
-        "coverage_at_20_full_ranker_20",
-        1.2,
-        2.0,
-        0.01,
-        label_a,
-        label_b,
+        &rnk_lbl, &format!("Full Catalog Coverage@{}", rnk_k), summary_diffs,
+        "coverage.json", &rnk_tag, &format!("coverage_at_{}_full_{}", rnk_k, rnk_tag),
+        1.2, 2.0, 0.01, label_a, label_b,
     );
     dim_long_tail.eval_summary_scalar(
-        "Ranker@20",
-        "Catalog Exposure Gini@20 (Lower=More Equitable)",
-        summary_diffs,
-        "coverage.json",
-        "ranker_20",
-        "gini_at_20_full_ranker_20",
-        1.2,
-        1.5,
-        0.01,
-        label_a,
-        label_b,
+        &rnk_lbl, &format!("Catalog Exposure Gini@{} (Lower=More Equitable)", rnk_k), summary_diffs,
+        "coverage.json", &rnk_tag, &format!("gini_at_{}_full_{}", rnk_k, rnk_tag),
+        1.2, 1.5, 0.01, label_a, label_b,
     );
     dim_long_tail.eval_summary_scalar(
-        "Ranker@20",
-        "Bottom-80% Catalog Impression Share@20",
-        summary_diffs,
-        "coverage.json",
-        "ranker_20",
-        "lorenz_at_20_bottom_80_share_ranker_20",
-        1.2,
-        2.0,
-        0.005,
-        label_a,
-        label_b,
+        &rnk_lbl, &format!("Bottom-80% Catalog Impression Share@{}", rnk_k), summary_diffs,
+        "coverage.json", &rnk_tag, &format!("lorenz_at_{}_bottom_80_share_{}", rnk_k, rnk_tag),
+        1.2, 2.0, 0.005, label_a, label_b,
     );
 
-    // -------------------------------------------------------------------------
     // 4. Cross-User Personalization, Slate Genre Variety & Light-User Retention
-    // -------------------------------------------------------------------------
     let mut dim_personalization = DimensionAccumulator::new(
         "personalization_diversity_and_cohort_retention",
         "Cross-User Personalization, Slate Genre Variety & Light-User Retention",
@@ -1298,41 +1331,39 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(div20) = parquet_stats.get("diversity_metrics_k_20_ranker_20.parquet") {
-        if let Some(st) = div20.global.get("interlist_diversity") {
-            dim_personalization.eval_parquet_stat("Ranker@20", "Inter-List Diversity (Personalization)", st, 1.5, label_a, label_b);
+    if let Some(div_rnk) = parquet_stats.get(&f_div_rnk) {
+        if let Some(st) = div_rnk.global.get("interlist_diversity") {
+            dim_personalization.eval_parquet_stat(&rnk_lbl, "Inter-List Diversity (Personalization)", st, 1.5, label_a, label_b);
         }
-        if let Some(st) = div20.global.get("intralist_diversity") {
-            dim_personalization.eval_parquet_stat("Ranker@20", "Intra-List Diversity (Genre Breadth)", st, 1.5, label_a, label_b);
-        }
-    }
-    if let Some(div100) = parquet_stats.get("diversity_metrics_k_100_retrieval_ann_100.parquet") {
-        if let Some(st) = div100.global.get("intralist_diversity") {
-            dim_personalization.eval_parquet_stat("Retriever@100", "Intra-List Diversity@100", st, 1.0, label_a, label_b);
-        }
-        if let Some(st) = div100.global.get("interlist_diversity") {
-            dim_personalization.eval_parquet_stat("Retriever@100", "Inter-List Diversity@100", st, 1.0, label_a, label_b);
+        if let Some(st) = div_rnk.global.get("intralist_diversity") {
+            dim_personalization.eval_parquet_stat(&rnk_lbl, "Intra-List Diversity (Genre Breadth)", st, 1.5, label_a, label_b);
         }
     }
-    if let Some(rnk) = parquet_stats.get("stratified_metrics_top_20_ranker_20.parquet") {
+    if let Some(div_ret) = parquet_stats.get(&f_div_ret) {
+        if let Some(st) = div_ret.global.get("intralist_diversity") {
+            dim_personalization.eval_parquet_stat(&ret_full_lbl, &format!("Intra-List Diversity@{}", ret_k), st, 1.0, label_a, label_b);
+        }
+        if let Some(st) = div_ret.global.get("interlist_diversity") {
+            dim_personalization.eval_parquet_stat(&ret_full_lbl, &format!("Inter-List Diversity@{}", ret_k), st, 1.0, label_a, label_b);
+        }
+    }
+    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
         if let Some(u2) = rnk.by_tier.get("user_tier_2") {
             if let Some(st) = u2.get("ndcg_global") {
-                dim_personalization.eval_parquet_stat("Ranker@20 Light Users (Tier 2)", "NDCG@20", st, 1.3, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.3, label_a, label_b);
             }
             if let Some(st) = u2.get("recall_global") {
-                dim_personalization.eval_parquet_stat("Ranker@20 Light Users (Tier 2)", "Recall@20", st, 1.2, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.2, label_a, label_b);
             }
         }
         if let Some(u1) = rnk.by_tier.get("user_tier_1") {
             if let Some(st) = u1.get("ndcg_global") {
-                dim_personalization.eval_parquet_stat("Ranker@20 Mid-Tail Users (Tier 1)", "NDCG@20", st, 1.0, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Mid-Tail Users (Tier 1)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
             }
         }
     }
 
-    // -------------------------------------------------------------------------
     // 5. Cold-Start Onboarding & New Catalog Launch Resilience
-    // -------------------------------------------------------------------------
     let mut dim_cold_start = DimensionAccumulator::new(
         "cold_start_onboarding_and_launch_velocity",
         "New User Onboarding & New Catalog Launch Cold-Start Resilience",
@@ -1343,42 +1374,40 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(csm_rnk) = parquet_stats.get("stratified_metrics_top_20_ranker_20_cold_start_movies.parquet") {
+    if let Some(csm_rnk) = parquet_stats.get(&f_csm_rnk) {
         if let Some(st) = csm_rnk.global.get("ndcg_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Movies Ranker@20", "NDCG@20", st, 1.5, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = csm_rnk.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Movies Ranker@20", "Recall@20", st, 1.3, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.3, label_a, label_b);
         }
         if let Some(st) = csm_rnk.global.get("rr_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Movies Ranker@20", "MRR@20", st, 1.0, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
         }
     }
-    if let Some(csm_ret) = parquet_stats.get("stratified_metrics_top_100_retrieval_ann_100_cold_start_movies.parquet") {
+    if let Some(csm_ret) = parquet_stats.get(&f_csm_ret) {
         if let Some(st) = csm_ret.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Movies Retriever@100", "Recall@100", st, 1.2, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", ret_full_lbl), &format!("Recall@{}", ret_k), st, 1.2, label_a, label_b);
         }
     }
-    if let Some(csu_rnk) = parquet_stats.get("stratified_metrics_top_20_ranker_20_cold_start_users.parquet") {
+    if let Some(csu_rnk) = parquet_stats.get(&f_csu_rnk) {
         if let Some(st) = csu_rnk.global.get("ndcg_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Users Ranker@20", "NDCG@20", st, 1.5, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = csu_rnk.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Users Ranker@20", "Recall@20", st, 1.3, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.3, label_a, label_b);
         }
         if let Some(st) = csu_rnk.global.get("rr_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Users Ranker@20", "MRR@20", st, 1.0, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
         }
     }
-    if let Some(csu_ret) = parquet_stats.get("stratified_metrics_top_100_retrieval_ann_100_cold_start_users.parquet") {
+    if let Some(csu_ret) = parquet_stats.get(&f_csu_ret) {
         if let Some(st) = csu_ret.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat("Cold-Start Users Retriever@100", "Recall@100", st, 1.2, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", ret_full_lbl), &format!("Recall@{}", ret_k), st, 1.2, label_a, label_b);
         }
     }
 
-    // -------------------------------------------------------------------------
     // 6. Latent Space Health, Anti-Oversmoothing & Hub Suppression
-    // -------------------------------------------------------------------------
     let mut dim_geometry = DimensionAccumulator::new(
         "latent_geometry_and_anti_hubness",
         "Latent Space Health, Anti-Oversmoothing & Hub Suppression",
@@ -1389,57 +1418,33 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(ctx_u) = parquet_stats.get("contextual_hubness_user_stats_k_20_ranker_contextual_k_20.parquet") {
+    if let Some(ctx_u) = parquet_stats.get(&f_ctx_u) {
         if let Some(st) = ctx_u.global.get("avg_slate_anisotropy") {
-            dim_geometry.eval_parquet_stat("GATv2 Contextual User Stats@20", "Slate Anisotropy (Lower=Less Oversmoothing)", st, 1.3, label_a, label_b);
+            dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Slate Anisotropy (Lower=Less Oversmoothing)", st, 1.3, label_a, label_b);
         }
         if let Some(st) = ctx_u.global.get("avg_slate_nk") {
-            dim_geometry.eval_parquet_stat("GATv2 Contextual User Stats@20", "Hub Exposure N_k (Lower=Less Hub Dominance)", st, 1.0, label_a, label_b);
+            dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Hub Exposure N_k (Lower=Less Hub Dominance)", st, 1.0, label_a, label_b);
         }
     }
-    if let Some(hub_u) = parquet_stats.get("hubness_user_stats_k_20_ranker_20.parquet") {
+    if let Some(hub_u) = parquet_stats.get(&f_hub_u) {
         if let Some(st) = hub_u.global.get("avg_slate_sim_to_centroid") {
-            dim_geometry.eval_parquet_stat("Ranker@20 Hubness", "Slate Proximity to Global Centroid (Lower=Better)", st, 1.0, label_a, label_b);
+            dim_geometry.eval_parquet_stat(&format!("{} Hubness", rnk_lbl), "Slate Proximity to Global Centroid (Lower=Better)", st, 1.0, label_a, label_b);
         }
     }
     dim_geometry.eval_summary_scalar(
-        "GATv2 Contextual Hubness",
-        "Contextual k-NN Skewness",
-        summary_diffs,
-        "contextual_hubness_k_20.json",
-        "default",
-        "ctx_hubness_skewness_ranker_contextual_k_20",
-        1.2,
-        5.0,
-        0.20,
-        label_a,
-        label_b,
+        "GATv2 Contextual Hubness", "Contextual k-NN Skewness", summary_diffs,
+        &f_ctx_json, "default", &format!("ctx_hubness_skewness_ranker_contextual_k_{}", rnk_k),
+        1.2, 5.0, 0.20, label_a, label_b,
     );
     dim_geometry.eval_summary_scalar(
-        "GATv2 Movie Spherical Fidelity",
-        "Mean Resultant Length R_bar (Higher=More Stable)",
-        summary_diffs,
-        "gatv2_spherical_fidelity.json",
-        "GATv2_spherical_fidelity_movie",
-        "mean_resultant_length_avg",
-        1.2,
-        1.5,
-        0.01,
-        label_a,
-        label_b,
+        "GATv2 Movie Spherical Fidelity", "Mean Resultant Length R_bar (Higher=More Stable)", summary_diffs,
+        "gatv2_spherical_fidelity.json", "GATv2_spherical_fidelity_movie", "mean_resultant_length_avg",
+        1.2, 1.5, 0.01, label_a, label_b,
     );
     dim_geometry.eval_summary_scalar(
-        "GATv2 User Spherical Fidelity",
-        "Mean Resultant Length R_bar (Higher=More Stable)",
-        summary_diffs,
-        "gatv2_spherical_fidelity.json",
-        "GATv2_spherical_fidelity_user",
-        "mean_resultant_length_avg",
-        1.2,
-        1.5,
-        0.01,
-        label_a,
-        label_b,
+        "GATv2 User Spherical Fidelity", "Mean Resultant Length R_bar (Higher=More Stable)", summary_diffs,
+        "gatv2_spherical_fidelity.json", "GATv2_spherical_fidelity_user", "mean_resultant_length_avg",
+        1.2, 1.5, 0.01, label_a, label_b,
     );
 
     let scorecard = vec![
@@ -1453,7 +1458,6 @@ fn evaluate_business_value_scorecard(
 
     let mut best_by_goal = BTreeMap::new();
     let mut decision_matrix = Vec::new();
-
     for dim in &scorecard {
         best_by_goal.insert(
             dim.dimension_id.clone(),
@@ -1675,6 +1679,7 @@ pub fn generate_comparison_graphics(
     output_dir: &Path,
     label_a: &str,
     label_b: &str,
+    ranker_k: usize,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
 
     ensure_plotters_font_registered();
@@ -1682,13 +1687,13 @@ pub fn generate_comparison_graphics(
     fs::create_dir_all(output_dir)?;
 
     // 1. Render Lorenz Curve Comparison
-    let l_a_path = summary_dir_a.join("lorenz_curve_top_20_ranker_20.json");
-    let l_b_path = summary_dir_b.join("lorenz_curve_top_20_ranker_20.json");
+    let l_a_path = summary_dir_a.join(format!("lorenz_curve_top_{}_ranker_{}.json", ranker_k, ranker_k));
+    let l_b_path = summary_dir_b.join(format!("lorenz_curve_top_{}_ranker_{}.json", ranker_k, ranker_k));
     if l_a_path.is_file() && l_b_path.is_file() {
         let curve_a: Vec<f64> = serde_json::from_reader(BufReader::new(File::open(l_a_path)?))?;
         let curve_b: Vec<f64> = serde_json::from_reader(BufReader::new(File::open(l_b_path)?))?;
 
-        let file_path = output_dir.join("lorenz_curve_comparison.png");
+        let file_path = output_dir.join("lorenz_curve_comparison.svg");
         let root = SVGBackend::new(&file_path, (800, 800)).into_drawing_area();
         root.fill(&WHITE)?;
 
@@ -1742,8 +1747,8 @@ pub fn generate_comparison_graphics(
     }
 
     // 2. Load Parquet Data for Stratified & Delta Analysis
-    let strat_file = "stratified_metrics_top_20_ranker_20.parquet";
-    let path_a = parquet_dir_a.join(strat_file);
+    let strat_file = format!("stratified_metrics_top_{}_ranker_{}.parquet", ranker_k, ranker_k);
+    let path_a = parquet_dir_a.join(strat_file.clone());
     let path_b = parquet_dir_b.join(strat_file);
 
     if path_a.is_file() && path_b.is_file() {
@@ -1773,7 +1778,7 @@ pub fn generate_comparison_graphics(
             if joined.height() > 0 {
                 // Render User Tier Grouped Bar Chart
                 if joined.schema().contains("user_tier") {
-                    let file_path = output_dir.join("user_tier_stratification.png");
+                    let file_path = output_dir.join("user_tier_stratification.svg");
                     let root = SVGBackend::new(&file_path, (900, 500)).into_drawing_area();
                     root.fill(&WHITE)?;
 
@@ -1804,12 +1809,13 @@ pub fn generate_comparison_graphics(
                         }
                     }
 
+                    let y_max = mean_ndcg_a.iter().chain(mean_ndcg_b.iter()).copied().fold(0.05_f64, f64::max) * 1.25;
                     let mut chart = ChartBuilder::on(&root)
                         .caption(format!("Performance Stratification by User Tier: {} vs {}", label_b, label_a), ("sans-serif", 20).into_font())
                         .margin(25)
                         .x_label_area_size(40)
                         .y_label_area_size(40)
-                        .build_cartesian_2d(0f64..3f64, 0f64..1f64)?;
+                        .build_cartesian_2d(0f64..3f64, 0f64..y_max)?;
 
                     // Tier 0 = Power Users (top 20%), Tier 1 = Mid-Tail (middle 60%), Tier 2 = Light Users (bottom 20%)
                     chart.configure_mesh().x_labels(3).x_label_formatter(&|v| match *v as i32 {
@@ -1899,7 +1905,7 @@ if p_a.is_file() and p_b.is_file():
                     axes[idx].legend(frameon=True, fontsize=9)
             plt.suptitle(f"Paired Per-User Delta Distribution: {{label_b}} vs {{label_a}}", fontsize=14, fontweight="bold", y=1.02)
             plt.tight_layout()
-            plt.savefig(out_dir / "paired_deltas_distribution.png", dpi=300, bbox_inches="tight")
+            plt.savefig(out_dir / "paired_deltas_distribution.svg", dpi=300, bbox_inches="tight")
             plt.close()
 
         # 2. User Tier Stratification (Tier 0 = Power, Tier 1 = Mid-Tail, Tier 2 = Light)
@@ -1924,7 +1930,7 @@ if p_a.is_file() and p_b.is_file():
                 plt.xlabel("User Interaction Tier", fontsize=11)
                 plt.legend(title="Model Run", frameon=True)
                 plt.tight_layout()
-                plt.savefig(out_dir / "user_tier_stratification.png", dpi=300, bbox_inches="tight")
+                plt.savefig(out_dir / "user_tier_stratification.svg", dpi=300, bbox_inches="tight")
                 plt.close()
 
 # 3. Lorenz Curve Comparison
@@ -1945,7 +1951,7 @@ if l_a.is_file() and l_b.is_file():
         plt.ylabel("Cumulative Recommendations Share (%)", fontsize=11)
         plt.legend(frameon=True, loc="upper left")
         plt.tight_layout()
-        plt.savefig(out_dir / "lorenz_curve_comparison.png", dpi=300, bbox_inches="tight")
+        plt.savefig(out_dir / "lorenz_curve_comparison.svg", dpi=300, bbox_inches="tight")
         plt.close()
 
 print("[Graphics] Comparison charts rendered successfully.")
@@ -2017,6 +2023,8 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         args.alpha,
     );
 
+    let (_ret_k, ranker_k) = detect_funnel_ks(&parquet_stats);
+
     println!("[4/4] Generating publication-ready comparison graphics...");
     if let Err(e) = generate_comparison_graphics(
         &args.parquet_dir_a,
@@ -2026,6 +2034,7 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         &args.output_dir,
         &label_a,
         &label_b,
+        ranker_k,
     ) {
         eprintln!("[Graphics] Warning: Failed to render comparison graphics: {}", e);
     }
@@ -2092,15 +2101,15 @@ mod compare_post_training_analysis {
     #[test]
     fn test_compare_two_runs() -> Result<(), Box<dyn Error + Send + Sync>> {
         let q_ver_a: usize = 1;
-        let r_ver_a: usize = 2;
+        let r_ver_a: usize = 1;
         let q_ver_b: usize = 1;
-        let r_ver_b: usize = 3;
+        let r_ver_b: usize = 2;
 
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../");
 
-        let base_dir_a = project_root.join("TMP02");
-        let base_dir_b = project_root.join("TMP03");
+        let base_dir_a = project_root.join("TMP04");
+        let base_dir_b = project_root.join("TMP10");
 
         let target_dir = project_root.join("bin");
         let output_dir = target_dir.join(

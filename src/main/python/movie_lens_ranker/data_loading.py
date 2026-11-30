@@ -35,7 +35,10 @@ def create_train_and_val_dataloaders(
         ratings_val_history_uris:List[str],
         ratings_val_disliked_uris:List[str],
         max_history:int, num_candidates:int,
-        num_epochs:int, batch_size:int, seed:int=0) -> Tuple[DataLoader, DataLoader]:
+        num_epochs:int, batch_size:int, seed:int=0,
+        train_type2_ratio: float = 0.55, #default should be same in HardNegativeSampling.py
+        train_type2_skip_top_k = 0, #default should be same in HardNegativeSampling.py
+) -> Tuple[DataLoader, DataLoader]:
         
     all_movie_ids: List[int] = read_movies_array_record(movies_uri, batch_size=batch_size)
 
@@ -60,7 +63,8 @@ def create_train_and_val_dataloaders(
         ratings_history_uris = ratings_train_history_uris,
         ratings_disliked_uris = ratings_train_disliked_uris,
         max_history=max_history, num_candidates=num_candidates,
-        num_epochs=num_epochs, batch_size=batch_size, seed=seed)
+        num_epochs=num_epochs, batch_size=batch_size, seed=seed,
+        type2_ratio=train_type2_ratio, type2_skip_top_k = train_type2_skip_top_k)
     
     val_dataloader = _create_dataloader(
         user_movie_embeddings = user_movie_embeddings,
@@ -136,7 +140,10 @@ def _create_dataloader(
         ratings_history_uris: List[str],
         ratings_disliked_uris: List[str],
         max_history: int, num_candidates: int,
-        num_epochs:int, batch_size: int, seed: int, shuffle:bool=True) -> DataLoader:
+        num_epochs:int, batch_size: int, seed: int, shuffle:bool=True,
+        type2_ratio: float = 0.55, #default should be same in HardNegativeSampling.py
+        type2_skip_top_k = 0, #default should be same in HardNegativeSampling.py
+) -> DataLoader:
     
     shard_opts = grain.sharding.ShardByJaxProcess()
     logging.info(f'grain shard_opts={shard_opts}')
@@ -187,7 +194,10 @@ def _create_dataloader(
                 history_lookup_disliked=user_disliked_history,
                 all_movie_ids=all_movie_ids,
                 recommendations=recommendations,
-                num_candidates=num_candidates),
+                num_candidates=num_candidates,
+                type2_ratio=type2_ratio,
+                type2_skip_top_k=type2_skip_top_k
+            ),
             SparseLocalSubgraphTransform(user_movie_embeddings=user_movie_embeddings),
             SuperGraphPaddingTransform(batch_size=batch_size,
                 max_history=max_history, num_candidates=num_candidates,
