@@ -65,6 +65,9 @@ fn build_graph_arrays(
 
     for i in 0..candidate_ids.len() {
         let movie_id = candidate_ids[i];
+        if movie_id < 1 {
+            let _pause = 1;
+        }
         let m_idx = (movie_id as usize) - movie_id_offset_to_0;
         let i00 = m_idx * embed_len;
         node_embeddings[emb_off..(emb_off + embed_len)]

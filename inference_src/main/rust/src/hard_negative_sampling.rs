@@ -47,7 +47,7 @@ fn flat_to_rows(flat: &[i32], n_rows: usize, row_width: usize, pad_value: i32) -
 
 /// Reads each user's valid movie IDs strictly `< target_ts` directly from `UserHistory`'s
 /// read-only dense arrays without allocating an intermediate `(batch_size * max_history)`
-/// padded buffer. Optionally prepends `prepend_ids[i]` at column 0 of each row.
+/// padded buffer. Optionally prepends `prepend_ids[i]` (if `!= pad_value`) at column 0 of each row.
 fn extract_history_before_timestamp(
     history: &UserHistory,
     user_ids: &[i32],
@@ -60,7 +60,10 @@ fn extract_history_before_timestamp(
 
     if max_hist == 0 {
         return match prepend_ids {
-            Some(ids) => ids.iter().map(|&id| vec![id]).collect(),
+            Some(ids) => ids
+                .iter()
+                .map(|&id| if id != pad_val { vec![id] } else { Vec::new() })
+                .collect(),
             None => vec![Vec::new(); user_ids.len()],
         };
     }
@@ -83,7 +86,10 @@ fn extract_history_before_timestamp(
             let extra = usize::from(prepend_ids.is_some());
             let mut row = Vec::with_capacity(extra + valid_end);
             if let Some(ids) = prepend_ids {
-                row.push(ids[i]);
+                let id = ids[i];
+                if id != pad_val {
+                    row.push(id);
+                }
             }
             for &m in &user_movies[..valid_end] {
                 if m != pad_val {
@@ -127,6 +133,11 @@ impl HardNegativeSamplingTransform {
         }
 
         let pad_value = history_lookup.pad_value;
+        if all_movie_ids.contains(&pad_value) {
+            return Err(format!(
+                "all_movie_ids must not contain pad_value ({pad_value})"
+            ));
+        }
         if history_lookup_disliked.pad_value != pad_value {
             return Err(format!(
                 "history_lookup_disliked.pad_value ({}) must match history_lookup.pad_value ({})",
@@ -137,6 +148,13 @@ impl HardNegativeSamplingTransform {
             return Err(format!(
                 "recommendations.pad_value ({}) must match history_lookup.pad_value ({})",
                 recommendations.pad_value, pad_value
+            ));
+        }
+        if recommendations.movie_ids.len() != recommendations.timestamps.len() {
+            return Err(format!(
+                "recommendations.movie_ids.len() ({}) must match recommendations.timestamps.len() ({})",
+                recommendations.movie_ids.len(),
+                recommendations.timestamps.len()
             ));
         }
         if recommendations.num_users > 0
@@ -180,45 +198,68 @@ impl HardNegativeSamplingTransform {
         self.num_candidates - 1
     }
 
-    #[inline]
-    fn rec_row_length(&self) -> usize {
-        if self.recommendations.num_users == 0 {
-            0
-        } else {
-            self.recommendations.movie_ids.len() / self.recommendations.num_users
-        }
-    }
+    /// Selects a guaranteed non-`pad_value` backfill movie from `self.all_movie_ids`:
+    /// 1. Prefers an unseen movie not in `watched_and_positive`, `excluded_pos`, or `existing`.
+    /// 2. Falls back to any catalog movie not equal to `excluded_pos` and not in `existing`.
+    /// 3. Final fallback (only if catalog size < `num_candidates`) matches Python's
+    ///    `rng.choice(self.all_movie_ids)` while still avoiding `excluded_pos` and `pad_value`.
+    fn pick_backfill_movie(
+        &self,
+        excluded_pos: Option<i32>,
+        watched_and_positive: &[i32],
+        existing: &[i32],
+        rng: &mut SplitMix64,
+    ) -> i32 {
+        let n_catalog = self.all_movie_ids.len();
 
-    /// Equivalent to Python `RecommendedMovies.get_all_recommended_movies(user_id=user_ids)`.
-    /// Uses `RecommendedMovies`'s 1-based user indexing (`user_idx = (uid - 1) as usize`).
-    fn get_all_recommended_movies_rows(&self, user_ids: &[i32]) -> Vec<Vec<i32>> {
-        let row_len = self.rec_row_length();
-        if row_len == 0 {
-            return vec![Vec::new(); user_ids.len()];
+        // 1. Fast random rejection sampling: unseen, not positive, not duplicate
+        for _ in 0..64 {
+            let cand = self.all_movie_ids[rng.gen_range_usize(n_catalog)];
+            if cand != self.pad_value
+                && excluded_pos != Some(cand)
+                && !watched_and_positive.contains(&cand)
+                && !existing.contains(&cand)
+            {
+                return cand;
+            }
         }
 
-        user_ids
-            .par_iter()
-            .map(|&uid| {
-                if uid < 1 || (uid as usize) > self.recommendations.num_users {
-                    return Vec::new();
-                }
-                let user_idx = (uid - 1) as usize;
-                let start = user_idx * row_len;
-                let end = start + row_len;
-                self.recommendations.movie_ids[start..end]
-                    .iter()
-                    .copied()
-                    .filter(|&m| m != self.pad_value)
-                    .collect()
-            })
-            .collect()
+        // 2. Deterministic full scan: unseen, not positive, not duplicate
+        let start = rng.gen_range_usize(n_catalog);
+        for offset in 0..n_catalog {
+            let cand = self.all_movie_ids[(start + offset) % n_catalog];
+            if cand != self.pad_value
+                && excluded_pos != Some(cand)
+                && !watched_and_positive.contains(&cand)
+                && !existing.contains(&cand)
+            {
+                return cand;
+            }
+        }
+
+        // 3. Deterministic full scan: not positive, not duplicate (when user watched nearly entire catalog)
+        for offset in 0..n_catalog {
+            let cand = self.all_movie_ids[(start + offset) % n_catalog];
+            if cand != self.pad_value && excluded_pos != Some(cand) && !existing.contains(&cand) {
+                return cand;
+            }
+        }
+
+        // 4. Last resort (catalog smaller than num_candidates): avoid pad_value and excluded_pos
+        for offset in 0..n_catalog {
+            let cand = self.all_movie_ids[(start + offset) % n_catalog];
+            if cand != self.pad_value && excluded_pos != Some(cand) {
+                return cand;
+            }
+        }
+
+        // Guaranteed != self.pad_value by constructor validation
+        self.all_movie_ids[start]
     }
 
     /// Shared internal sampler used by both `sample_candidates_with_pos` and
     /// `sample_negative_candidates`. Returns `(negatives, rng)` where `negatives` has shape
-    /// `(user_ids.len(), self.num_candidates - 1)` with any remaining `pad_value` slots
-    /// backfilled from `self.all_movie_ids`.
+    /// `(user_ids.len(), self.num_candidates - 1)` with zero `pad_value` entries.
     fn sample_negatives_internal(
         &self,
         user_ids: &[i32],
@@ -278,7 +319,7 @@ impl HardNegativeSamplingTransform {
         );
 
         let seed2 = rng.next_u64() & 0x7FFF_FFFF;
-        let rec_row_len = self.rec_row_length();
+        let rec_row_len = self.recommendations.row_length();
 
         let mut negatives = match self.strategy {
             SamplingStrategy::WorstRecommended => {
@@ -314,7 +355,8 @@ impl HardNegativeSamplingTransform {
                 )?
             }
             SamplingStrategy::MixedHard => {
-                let all_recommendations = self.get_all_recommended_movies_rows(user_ids);
+                let all_recommendations =
+                    self.recommendations.get_all_recommended_movies(user_ids);
                 let unseen_k = (n_negs * 2).max(20).min(rec_row_len);
                 let unseen_recommendations = if unseen_k > 0 {
                     let flat = self.recommendations.get_unseen_movies(
@@ -363,27 +405,24 @@ impl HardNegativeSamplingTransform {
             }
         };
 
-        // Backfill any leftover pad_values from the catalog, avoiding the positive item and duplicates
-        let n_catalog = self.all_movie_ids.len();
+        // Backfill any leftover pad_values from the catalog so no pad_value is ever returned
         for (row_idx, neg_row) in negatives.iter_mut().enumerate() {
             let excluded_pos = positive_ids.map(|ids| ids[row_idx]);
+            let watched_row = &watched_and_positive[row_idx];
             for slot_idx in 0..neg_row.len() {
                 if neg_row[slot_idx] == self.pad_value {
-                    let mut chosen = self.all_movie_ids[rng.gen_range_usize(n_catalog)];
-                    for _ in 0..64 {
-                        let cand = self.all_movie_ids[rng.gen_range_usize(n_catalog)];
-                        if cand != self.pad_value
-                            && excluded_pos != Some(cand)
-                            && !neg_row.contains(&cand)
-                        {
-                            chosen = cand;
-                            break;
-                        }
-                    }
-                    neg_row[slot_idx] = chosen;
+                    neg_row[slot_idx] =
+                        self.pick_backfill_movie(excluded_pos, watched_row, neg_row, &mut rng);
                 }
             }
         }
+
+        debug_assert!(
+            negatives
+                .iter()
+                .all(|row| row.len() == n_negs && row.iter().all(|&id| id != self.pad_value)),
+            "HardNegativeSamplingTransform produced a pad_value or wrong row length in negatives"
+        );
 
         Ok((negatives, rng))
     }
@@ -423,7 +462,7 @@ impl HardNegativeSamplingTransform {
 
     /// Maps a batch of `(user_ids, positive_ids, timestamps)` to `candidate_ids` and `labels`
     /// of shape `(batch_size, num_candidates)` containing the positive item and `num_candidates - 1`
-    /// sampled negatives.
+    /// sampled negatives. Guaranteed never to return `pad_value`.
     pub fn sample_candidates_with_pos(
         &self,
         user_ids: &[i32],
@@ -443,14 +482,13 @@ impl HardNegativeSamplingTransform {
             });
         }
 
-        let n_catalog = self.all_movie_ids.len();
         let mut candidate_ids: Vec<Vec<i32>> = positive_ids
             .iter()
             .zip(negatives.into_iter())
             .map(|(&pos_id, neg_row)| {
                 let mut row = Vec::with_capacity(self.num_candidates);
                 let safe_pos = if pos_id == self.pad_value {
-                    self.all_movie_ids[rng.gen_range_usize(n_catalog)]
+                    self.pick_backfill_movie(None, &[], &neg_row, &mut rng)
                 } else {
                     pos_id
                 };
@@ -472,6 +510,13 @@ impl HardNegativeSamplingTransform {
             let seed3 = rng.next_u64() & 0x7FFF_FFFF;
             simultaneous_shuffle(&mut candidate_ids, &mut labels, seed3)?;
         }
+
+        debug_assert!(
+            candidate_ids.iter().all(|row| {
+                row.len() == self.num_candidates && row.iter().all(|&id| id != self.pad_value)
+            }),
+            "HardNegativeSamplingTransform produced a pad_value or wrong row length in candidate_ids"
+        );
 
         Ok(SampledCandidates {
             candidate_ids,

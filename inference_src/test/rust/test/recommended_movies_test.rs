@@ -7,15 +7,15 @@ mod recommended_movies_tests {
     use helper::get_recommended_movies_uris;
     use inference_engine::recommended_movies::build_recommended_movies;
 
-    #[test]
-    pub fn test_movie_recomendations_build() {
+    #[tokio::test]
+    pub async fn test_movie_recomendations_build() {
         let q_ver = 1;
         let (movies_rec_uri, movies_rec_ts_uri) = get_recommended_movies_uris(q_ver);
 
         let num_users: usize = 6040;
 
         let recommended_movies =
-            build_recommended_movies(num_users, &movies_rec_uri, &movies_rec_ts_uri);
+            build_recommended_movies(num_users, &movies_rec_uri, &movies_rec_ts_uri).await;
 
         assert!(recommended_movies.movie_ids.len() > num_users);
         let num_movies = recommended_movies.movie_ids.len() / num_users;

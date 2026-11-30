@@ -18,7 +18,7 @@ mod client_tests {
     use inference_engine::pb::{UsersRequest, MoviesRequest};
     use inference_engine::query_model_metadata::QueryModelMetadata;
     use inference_engine::ranker_model_metadata::RankerModelMetadata;
-    use inference_engine::recommended_movies::{build_recommended_movies_async};
+    use inference_engine::recommended_movies::{build_recommended_movies};
     use inference_engine::user_history::{build_user_history, UserHistory};
     use inference_engine::reranker_prompt_formatter::{from_movie_db_and_yaml_files};
     use reranker_prompt::reranker_prompt_formatter::FormattedBatch;
@@ -389,7 +389,7 @@ mod client_tests {
 
         let (movies_rec_uri, movies_rec_ts_uri) = get_recommended_movies_uris(q_ver);
 
-        let recommended_movies = build_recommended_movies_async(
+        let recommended_movies = build_recommended_movies(
             metadata.num_catalog_users,
             &movies_rec_uri,
             &movies_rec_ts_uri,
@@ -496,7 +496,6 @@ mod client_tests {
 
                 // assert that each users candidate ids has the positive movie id at index 0
                 let ii0 = ii * metadata.num_candidates;
-                let ii1 = ii0 + metadata.num_candidates;
                 let cand0 = candidate_ids_batch[ii0];
                 let movie0 = movie_ids[i0 + ii];
                 assert_eq!(cand0, movie0);

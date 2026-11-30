@@ -18,6 +18,11 @@ class RecommendedMovies (object):
         movie_rec_file_path and both lists of movie_ids and timestamps are ordered to represent the same movies.
         note that recommended movies which have not been seen should have a timestamp larger than feasibly in the
         watch history, like ts_2050 = 2524608000 used by the retrieval project.
+
+        the recommended movies files  for each user and for each user are the
+         entire movie catalog scored for the user and sorted by descending recommendation score.
+         the parallel array of timestamps in them is initialized with 2524608000 as a timestamp for year 2050
+         by default and when th user has seen the movie already, that timestamp replaces the year 2050 value.
         """
         self.pad_value = -1
         self.ts_pad_value = 2524608000  # year 2050
