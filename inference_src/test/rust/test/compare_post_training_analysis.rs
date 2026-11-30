@@ -60,6 +60,8 @@ pub struct CompareArgs {
 // CONFIGURATION: METRIC POLARITY & PARQUET SCHEMAS
 // ==============================================================================
 
+const FLOAT32_DEADBAND: f64 = 1e-6;
+
 struct ParquetTestSpec {
     prefix: &'static str,
     join_key: &'static str,
@@ -92,7 +94,7 @@ const PARQUET_TEST_SPECS: &[ParquetTestSpec] = &[
     ParquetTestSpec {
         prefix: "popularity_bias_k_",
         join_key: "user_id",
-        columns: &["rec_mean_pop", "pop_bias_delta"],
+        columns: &["rec_mean_pop", "pop_bias_delta", "abs_pop_bias_delta"],
     },
     ParquetTestSpec {
         prefix: "diversity_metrics_k_",
@@ -167,9 +169,7 @@ fn infer_polarity(metric_name: &str) -> i32 {
     let negative_keys = [
         "gini",
         "top_10_share",
-        "pop_bias_delta",
-        "pop_bias_rec_mean",
-        "rec_mean_pop",
+        "abs_pop_bias_delta",
         "hubness_skewness",
         "hubness_max_nk",
         "hubness_centroid_corr",
@@ -356,11 +356,11 @@ fn student_t_critical_two_tailed(alpha: f64, df: f64) -> f64 {
 
 /// Wilcoxon signed-rank test (with tie-rank averaging and tie variance correction, `wilcox` zero handling)
 fn wilcoxon_signed_rank_test(diffs: &[f64]) -> (f64, f64, usize) {
-    // Exclude zero differences (|d| <= 1e-15)
+    // Exclude diffs within f32 accumulation noise so identical retrievers never trigger false positives
     let mut nz: Vec<(f64, f64)> = diffs
         .iter()
         .copied()
-        .filter(|d| d.is_finite() && d.abs() > 1e-15)
+        .filter(|d| d.is_finite() && d.abs() > FLOAT32_DEADBAND)
         .map(|d| (d.abs(), d.signum()))
         .collect();
 
@@ -449,7 +449,7 @@ fn compare_scalar_maps(
         };
         let polarity = infer_polarity(key);
 
-        let status = if abs_diff.abs() <= 1e-9 {
+        let status = if abs_diff.abs() <= FLOAT32_DEADBAND {
             "unchanged".to_string()
         } else if polarity == 1 {
             if abs_diff > 0.0 { "improved" } else { "degraded" }.to_string()
@@ -729,8 +729,10 @@ pub fn run_paired_stats_on_series(
 
     let (w_stat, w_pval, n_non_zero) = wilcoxon_signed_rank_test(&diffs);
 
-    let (t_stat, t_pval, cohens_dz, ci_low, ci_high) = if n_non_zero == 0 || std_diff <= 1e-15 {
-        (0.0, 1.0, 0.0, mean_diff, mean_diff)
+    let is_f32_noise = n_non_zero == 0 || std_diff <= FLOAT32_DEADBAND;
+
+    let (t_stat, t_pval, cohens_dz, ci_low, ci_high, w_pval_final) = if is_f32_noise {
+        (0.0, 1.0, 0.0, mean_diff, mean_diff, 1.0)
     } else {
         let n_f = n_pairs as f64;
         let df = n_f - 1.0;
@@ -739,15 +741,15 @@ pub fn run_paired_stats_on_series(
         let p = student_t_two_tailed_pvalue(t, df);
         let t_crit = student_t_critical_two_tailed(alpha, df);
         let dz = mean_diff / std_diff;
-        (t, p, dz, mean_diff - t_crit * se, mean_diff + t_crit * se)
+        (t, p, dz, mean_diff - t_crit * se, mean_diff + t_crit * se, w_pval)
     };
 
     let polarity = infer_polarity(metric_name);
-    let is_sig_t = t_pval < alpha;
-    let is_sig_w = w_pval < alpha;
+    let is_sig_t = !is_f32_noise && t_pval < alpha;
+    let is_sig_w = !is_f32_noise && w_pval_final < alpha;
     let is_sig_both = is_sig_t && is_sig_w;
 
-    let direction = if mean_diff.abs() <= 1e-12 {
+    let direction = if is_f32_noise || mean_diff.abs() <= FLOAT32_DEADBAND {
         "identical".to_string()
     } else if polarity == 1 {
         if mean_diff > 0.0 { "improved" } else { "degraded" }.to_string()
@@ -780,7 +782,7 @@ pub fn run_paired_stats_on_series(
         },
         wilcoxon_signed_rank: TestStatisticResult {
             statistic: clean_f64(w_stat),
-            p_value: clean_f64(w_pval),
+            p_value: clean_f64(w_pval_final),
             significant_at_alpha: is_sig_w,
         },
         significant_both_tests: is_sig_both,
@@ -829,9 +831,23 @@ pub fn compare_parquet_dirs(
         // Explicitly alias Run B's metric columns to `{col}_b` so there are no suffix collisions
         let mut b_select_exprs = vec![col(join_key).cast(DataType::Int64)];
         for &c in spec.columns {
+            if c == "abs_pop_bias_delta" {
+                if schema_b.contains("pop_bias_delta") {
+                    b_select_exprs.push(
+                        col("pop_bias_delta")
+                            .cast(DataType::Float64)
+                            .abs()
+                            .alias("abs_pop_bias_delta_b"),
+                    );
+                }
+                continue;
+            }
             if schema_b.contains(c) {
                 let expr = if c == "rr_global" {
-                    col(c).cast(DataType::Float64).fill_null(lit(0.0)).alias(format!("{}_b", c))
+                    col(c)
+                        .cast(DataType::Float64)
+                        .fill_null(lit(0.0))
+                        .alias(format!("{}_b", c))
                 } else {
                     col(c).cast(DataType::Float64).alias(format!("{}_b", c))
                 };
@@ -842,6 +858,14 @@ pub fn compare_parquet_dirs(
         let mut a_with_cols = vec![col(join_key).cast(DataType::Int64)];
         if schema_a.contains("rr_global") {
             a_with_cols.push(col("rr_global").cast(DataType::Float64).fill_null(lit(0.0)));
+        }
+        if schema_a.contains("pop_bias_delta") {
+            a_with_cols.push(
+                col("pop_bias_delta")
+                    .cast(DataType::Float64)
+                    .abs()
+                    .alias("abs_pop_bias_delta"),
+            );
         }
 
         let joined_df = df_a
@@ -1299,8 +1323,15 @@ fn evaluate_business_value_scorecard(
         }
     }
     if let Some(pop) = parquet_stats.get(&f_pop_rnk) {
-        if let Some(st) = pop.global.get("pop_bias_delta") {
-            dim_long_tail.eval_parquet_stat(&rnk_lbl, "Popularity Bias Delta (Lower=Less Bias)", st, 1.0, label_a, label_b);
+        if let Some(st) = pop.global.get("abs_pop_bias_delta") {
+            dim_long_tail.eval_parquet_stat(
+                &rnk_lbl,
+                "Popularity Calibration Error |pop_bias_delta| (Lower=Closer to Organic)",
+                st,
+                1.0,
+                label_a,
+                label_b,
+            );
         }
     }
     dim_long_tail.eval_summary_scalar(

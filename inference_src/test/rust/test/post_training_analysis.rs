@@ -335,6 +335,11 @@ mod post_training_analysis {
         let n_users = user_ids.len();
         println!("test n_unique_users={}", n_users);
 
+        // Sort deterministically by user_id so f32 reductions and sampling are identical across runs
+        let mut user_ts_pairs: Vec<(i32, i64)> = user_ids.into_iter().zip(timestamps).collect();
+        user_ts_pairs.sort_unstable_by_key(|&(uid, _)| uid);
+        let (user_ids, timestamps): (Vec<i32>, Vec<i64>) = user_ts_pairs.into_iter().unzip();
+
 
         // =========== RETRIEVAL ===============================
 
@@ -2209,15 +2214,19 @@ mod post_training_analysis {
         // =================================================================
         // CALCULATE GLOBAL USER CENTROID
         // =================================================================
-        let mut user_centroid = vec![0.0f32; embed_len];
+        // =================================================================
+        // CALCULATE GLOBAL USER CENTROID
+        // =================================================================
+        let mut user_centroid_f64 = vec![0.0f64; embed_len];
         for chunk in user_embeddings.chunks_exact(embed_len) {
             for (i, &val) in chunk.iter().enumerate() {
-                user_centroid[i] += val;
+                user_centroid_f64[i] += val as f64;
             }
         }
-        for val in user_centroid.iter_mut() {
-            *val /= n_users as f32;
-        }
+        let user_centroid: Vec<f32> = user_centroid_f64
+            .into_iter()
+            .map(|val| (val / n_users as f64) as f32)
+            .collect();
 
         // =================================================================
         //ITEM-LEVEL HUBNESS (N_k & Centroid Proximity)
