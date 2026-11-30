@@ -390,6 +390,26 @@ impl HardNegativeSamplingTransform {
                     self.pad_value,
                 )?;
 
+                // DEBUG ========
+                let min_catalog_id = self.all_movie_ids.iter().copied().min().unwrap_or(0);
+                let check_pool = |label: &str, rows: &[Vec<i32>]| {
+                    for (r_idx, row) in rows.iter().enumerate() {
+                        if let Some(&bad) = row.iter().find(|&&id| id != self.pad_value && id < min_catalog_id) {
+                            eprintln!(
+                                "[DEBUG hard_negative_sampling] {label} has id={bad} < min_catalog_id={min_catalog_id} \
+                 at row={r_idx} (user_id={}, ts={})",
+                                user_ids[r_idx], timestamps[r_idx]
+                            );
+                            break;
+                        }
+                    }
+                };
+                check_pool("type_1_neg", &type_1_neg);
+                check_pool("type_2_neg", &type_2_neg);
+                check_pool("type_3_neg", &type_3_neg);
+                check_pool("type_4_neg", &type_4_neg);
+                //===========
+
                 build_negative_pool(
                     &type_1_neg,
                     &type_2_neg,

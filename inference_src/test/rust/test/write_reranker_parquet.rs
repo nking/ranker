@@ -164,11 +164,8 @@ impl Harness {
 
             // `build_recommended_movies` creates its own internal Tokio runtime, so run it on
             // a blocking thread to avoid panicking inside the active async runtime.
-            let recs = tokio::task::spawn_blocking(move || {
-                build_recommended_movies(num_users, &movies_rec_uri, &movies_rec_ts_uri)
-            })
-                .await
-                .expect("build_recommended_movies blocking task panicked");
+            let recs= build_recommended_movies(num_users, &movies_rec_uri,
+                &movies_rec_ts_uri).await;
             recommendations = Some(recs);
         }
 
@@ -527,6 +524,67 @@ mod write_reranker_parquet {
                 false,
             ),
         ]));
+
+        // DEBUG
+        // --- DIAGNOSTIC: verify all movie_id sources share the same offset ID space ---
+        {
+            let searcher = harness.orchestrator._get_searcher();
+            let offset = searcher.get_offset_to_id() as i32;
+            let n_catalog = searcher.get_num_catalog_movies() as i32;
+            let expected_max = offset + n_catalog - 1;
+            println!(
+                "[DEBUG ID SPACE] searcher offset_to_id={offset}, num_catalog_movies={n_catalog}, expected_range=[{offset}..={expected_max}]"
+            );
+
+            let log_range = |name: &str, ids: &[i32], pad_val: Option<i32>| {
+                let mut min_v = i32::MAX;
+                let mut max_v = i32::MIN;
+                let mut valid_cnt = 0usize;
+                let mut below_offset = 0usize;
+                let mut above_max = 0usize;
+                let mut pad_cnt = 0usize;
+                let mut sample_bad: Vec<i32> = Vec::new();
+
+                for &id in ids {
+                    if pad_val == Some(id) {
+                        pad_cnt += 1;
+                        continue;
+                    }
+                    valid_cnt += 1;
+                    min_v = min_v.min(id);
+                    max_v = max_v.max(id);
+                    if id < offset {
+                        below_offset += 1;
+                        if sample_bad.len() < 10 {
+                            sample_bad.push(id);
+                        }
+                    } else if id > expected_max {
+                        above_max += 1;
+                        if sample_bad.len() < 10 {
+                            sample_bad.push(id);
+                        }
+                    }
+                }
+                println!(
+                    "[DEBUG ID SPACE] {name}: total={}, valid={valid_cnt}, pad={pad_cnt}, min={min_v}, max={max_v}, below_offset={below_offset}, above_max={above_max}, sample_bad={sample_bad:?}",
+                    ids.len()
+                );
+            };
+
+            let uh = harness.orchestrator._get_user_history();
+            log_range("user_history.movie_ids", &uh.movie_ids, Some(uh.pad_value));
+
+            if let Some(uh_dis) = harness.user_history_disliked.as_ref() {
+                log_range("user_history_disliked.movie_ids", &uh_dis.movie_ids, Some(uh_dis.pad_value));
+            }
+            if let Some(all_m) = harness.all_movie_ids.as_deref() {
+                log_range("all_movie_ids (MovieDb)", all_m, None);
+            }
+            if let Some(recs) = harness.recommendations.as_ref() {
+                log_range("recommendations.movie_ids", &recs.movie_ids, Some(recs.pad_value));
+            }
+            log_range("pos_df movie_ids (test_liked)", &movie_ids, None);
+        }
 
         // `orchestrator._get_user_history()` returns a cheap cloned `Arc<UserHistory>`;
         // `all_movie_ids` and `recommendations` are owned directly by `HardNegativeSamplingTransform`.

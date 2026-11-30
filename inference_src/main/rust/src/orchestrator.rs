@@ -703,6 +703,24 @@ impl Orchestrator {
             debug_assert_eq!(sampled_candidates.candidate_ids.len(),  n_users);
             debug_assert_eq!(sampled_candidates.candidate_ids[0].len(),  hard_negative_sampling.num_candidates());
 
+            let min_valid_movie_id = self.searcher.load().get_offset_to_id() as i32;
+            for (u_idx, row) in sampled_candidates.candidate_ids.iter().enumerate() {
+                if let Some((c_idx, bad_id)) = row
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .find(|&(_, id)| id < min_valid_movie_id)
+                {
+                    eprintln!(
+                        "[DEBUG _negatives_diagnostic] bad candidate_id={bad_id} at row={u_idx}, col={c_idx} \
+             (user_id={}, pos_movie_id={}, ts={}, min_valid_movie_id={min_valid_movie_id}); \
+             full_row={row:?}",
+                        chunk_users[u_idx], chunk_movies[u_idx], chunk_timestamps[u_idx]
+                    );
+                    break;
+                }
+            }
+
             // the resulting list of candidates has the positives in position 0 followed by the negatives.
             // we do not need shuffling since we are getting inference data to write to the parquet files.
             // we let the downstream reranker shuffle their positions.

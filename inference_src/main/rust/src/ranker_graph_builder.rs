@@ -54,10 +54,27 @@ fn build_graph_arrays(
     node_embeddings[0..embed_len].copy_from_slice(&user_embedding[0..embed_len]);
     let mut emb_off = embed_len;
 
+    let catalog_movies = movie_embeddings_catalog.len() / embed_len;
+
     for i in 0..n_real_history {
         let movie_id = history_movie_ids[i];
-        let m_idx = (movie_id as usize) - movie_id_offset_to_0;
+        let m_idx = usize::try_from(movie_id)
+            .ok()
+            .and_then(|id| id.checked_sub(movie_id_offset_to_0))
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "[DEBUG build_graph_arrays] HISTORY underflow: user_id={user_id}, idx={i}/{n_real_history}, \
+                 movie_id={movie_id}, offset={movie_id_offset_to_0}, catalog_movies={catalog_movies}, \
+                 history_movie_ids={:?}",
+                    &history_movie_ids[..n_real_history]
+                );
+                panic!("history movie_id={movie_id} < offset={movie_id_offset_to_0}");
+            });
         let i00 = m_idx * embed_len;
+        assert!(
+            i00 + embed_len <= movie_embeddings_catalog.len(),
+            "[DEBUG build_graph_arrays] HISTORY out-of-bounds: user_id={user_id}, idx={i}, movie_id={movie_id}, m_idx={m_idx}, catalog_movies={catalog_movies}"
+        );
         node_embeddings[emb_off..(emb_off + embed_len)]
             .copy_from_slice(&movie_embeddings_catalog[i00..(i00 + embed_len)]);
         emb_off += embed_len;
@@ -65,11 +82,23 @@ fn build_graph_arrays(
 
     for i in 0..candidate_ids.len() {
         let movie_id = candidate_ids[i];
-        if movie_id < 1 {
-            let _pause = 1;
-        }
-        let m_idx = (movie_id as usize) - movie_id_offset_to_0;
+        let m_idx = usize::try_from(movie_id)
+            .ok()
+            .and_then(|id| id.checked_sub(movie_id_offset_to_0))
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "[DEBUG build_graph_arrays] CANDIDATE underflow: user_id={user_id}, idx={i}/{}, \
+                 movie_id={movie_id}, offset={movie_id_offset_to_0}, catalog_movies={catalog_movies}, \
+                 candidate_ids={candidate_ids:?}",
+                    candidate_ids.len()
+                );
+                panic!("candidate movie_id={movie_id} < offset={movie_id_offset_to_0}");
+            });
         let i00 = m_idx * embed_len;
+        assert!(
+            i00 + embed_len <= movie_embeddings_catalog.len(),
+            "[DEBUG build_graph_arrays] CANDIDATE out-of-bounds: user_id={user_id}, idx={i}, movie_id={movie_id}, m_idx={m_idx}, catalog_movies={catalog_movies}"
+        );
         node_embeddings[emb_off..(emb_off + embed_len)]
             .copy_from_slice(&movie_embeddings_catalog[i00..(i00 + embed_len)]);
         emb_off += embed_len;
