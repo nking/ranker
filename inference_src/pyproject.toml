@@ -12,7 +12,7 @@ authors = [
 requires-python = ">=3.12,<3.14"
 dependencies = ["numpy>=1.24"]
 # Ensure inference_src/README.txt exists, or remove this line
-readme = "README.txt"
+#readme = "README.txt"
 license = { text = "MIT" }
 
 classifiers = [

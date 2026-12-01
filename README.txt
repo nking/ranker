@@ -380,16 +380,18 @@ Building the rust py03 bindings reranker prompt wheel
    for training to keep the prompt processing the
    same for train and inference.
 
-   *NOTE: after any change to Cargo.toml run
+   *NOTE: after any change to Cargo.toml run from inference_src
        cargo check -p reranker_prompt --features python
 
 to build the wheel on your computer:
 
-    make sure the project venv is activated
-
     cd inference_src
 
-    This only needs to be done once in directory inference_src:
+    make sure the project venv is activated.
+        e.g. conda create -n reranker_prompt python=3.12 -y && conda run -n reranker_prompt pip install -e .
+             conda activate reranker_prompt
+
+    The following 2 lines only need to be done once in directory inference_src:
       pip install "maturin[patchelf]>=1.14" ziglang
       cargo install cargo-zigbuild
 
@@ -402,15 +404,20 @@ to build the wheel on your computer:
     # Copy into your sibling reranker repo (clean old wheels first so the glob matches one file)
     for example, if reranker is a sibling directory to the ranker project:
         rm -f ../../reranker/wheels/reranker_prompt-*.whl
-        cp target/wheels/reranker_prompt-*.whl ../../reranker/wheels/
+        cp target/wheels/reranker_prompt-*manylinux*.whl ../../reranker/wheels/
 
    To update the reranker conda install so it will have the wheel too:
-   # With your `reranker` conda env activated:
+   conda deactivate
    cd ../../reranker
+   # With your `reranker` conda env activated:
+   conda activate reranker
    python -m pip install --force-reinstall --no-deps wheels/reranker_prompt-*.whl
 
    # Verify the import and check where it loaded from
    python -c "import reranker_prompt; print(reranker_prompt.__file__, reranker_prompt.RerankerPromptFormatter.candidate_labels(5))"
+
+   the result will be:
+       ['A', 'B', 'C', 'D', 'E']
 
    subsequent re-builds of the wheel and copies to reranker/wheels/
    can use this for the reinstall in the conda environment in the reranker directory:
