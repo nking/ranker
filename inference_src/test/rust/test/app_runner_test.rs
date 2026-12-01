@@ -8,6 +8,7 @@ mod app_runner_tests {
 
     use inference_engine::app_config::AppConfig;
     use inference_engine::app_runner::AppRunner;
+    use inference_engine::ranker_model_metadata::RankerModelMetadata;
     use crate::app_runner_tests::helper::get_config_json_uri;
 
     mod helper {
@@ -23,9 +24,14 @@ mod app_runner_tests {
         // Create a new channel to receive the bound address
         let (tx_addr, rx_addr) = oneshot::channel::<std::net::SocketAddr>();
 
+        let q_ver = 1;
+        let r_ver = 1;
+
         //  Configure a test instance binding to port (dynamic port allocation)
         let config_path = get_config_json_uri();
-        let config = AppConfig::load_from_file(&config_path).unwrap();
+        let mut config = AppConfig::load_from_file(&config_path).unwrap();
+
+        config.ranker_serving_is_batched = false;
 
         //  "ranker_metadata_uri": "../../../src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/1/assets.extra/metadata_batch.json"
         let filename = if config.ranker_serving_is_batched {
@@ -33,9 +39,12 @@ mod app_runner_tests {
         } else {
             "metadata_single.json"
         };
-        let _ranker_metadata_uri = format!(
+        let ranker_metadata_uri = format!(
             "{}/{}/assets.extra/{}",
-            config.ranker_models_path.trim_end_matches('/'), 1, filename);
+            config.ranker_models_path.trim_end_matches('/'), r_ver, filename);
+
+        let ranker_metadata = RankerModelMetadata::load_from_file(&ranker_metadata_uri)
+            .expect("Error while loading ranker metadata");
 
         let runner = AppRunner::new(config.clone());
 
@@ -69,16 +78,15 @@ mod app_runner_tests {
             ages: vec![25],
             timestamps: vec![1620000000],
             n_users: 1,
-            k : None,
-            query_model_version: Some(1),
-            ranker_model_version: Some(1)
+            k : Some(ranker_metadata.top_k as u32),
+            query_model_version: Some(q_ver),
+            ranker_model_version: Some(r_ver)
         });
 
-        // Assert success
-        let response = client.predict(request).await.expect("gRPC request failed");
-        let ranked_movies = response.into_inner();
-        println!("{:?}", ranked_movies);
-        assert!(ranked_movies.movie_ids.len() > 0);
+        let response = client.approx_nearest_neighbors(
+            request
+        ).await.expect("Error during ANN request").into_inner();
+        assert!(response.candidate_ids.len() > 0);
 
         // Trigger Shutdown
         let _ = tx_shutdown.send(());

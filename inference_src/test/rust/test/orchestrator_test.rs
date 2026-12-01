@@ -27,7 +27,6 @@ impl TestHarness {
         let query_uri = config.query_uri.clone();
         let ranker_uri = config.ranker_uri.clone();
         let ranker_n_local_devices = config.ranker_n_local_devices;
-        let ranker_top_k = config.ranker_top_k;
         let user_db_path: PathBuf = config.user_db_path.clone();
         let persisted_index_path : PathBuf = config.persisted_index_path.clone();
         let _params_json_uri : String = config.params_json_path;
@@ -118,14 +117,13 @@ mod orchestrator_tests {
         //approx_nearest_neighbors
         // ranks_only
 
-        let top_k = harness.orchestrator.ranker_top_k;
         let query_model_version = Some(VersionChoice::Version(1));
         let ranker_model_version = Some(VersionChoice::Version(1));
 
-        let ranker_metatadata =
+        let ranker_metadata =
             harness.orchestrator.get_or_fetch_ranker_metadata(ranker_model_version.clone())
                 .await.expect("error fetching ranker metadata");
-        let num_candidates = ranker_metatadata.num_candidates;
+        let num_candidates = ranker_metadata.num_candidates;
 
         let borrowed_vec: Vec<&str> = harness.test_uris.iter().map(|s| s.as_str()).collect();
         let pos_test_df: LazyFrame = load_and_concat_parquet(&borrowed_vec).expect("error reading test ratings into df");
@@ -140,7 +138,7 @@ mod orchestrator_tests {
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
                 query_model_version.clone(), ranker_model_version.clone()).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
-        users_request.k = Some(top_k as u32);
+        users_request.k = Some(ranker_metadata.top_k as u32);
 
         // ===========  predict ====================
         let predict_req = tonic::Request::new(users_request.clone());
@@ -149,10 +147,10 @@ mod orchestrator_tests {
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();
 
-        assert_eq!(ranked_movies.k as usize, top_k);
+        assert_eq!(ranked_movies.k as usize, ranker_metadata.top_k);
         assert_eq!(ranked_movies.user_ids.len(), n_users);
-        assert_eq!(ranked_movies.scores.len(), n_users * top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), n_users * top_k);
+        assert_eq!(ranked_movies.scores.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranked_movies.movie_ids.len(), n_users * ranker_metadata.top_k);
 
         // ===========  approx_nearest_neighbors ====================
 
@@ -160,7 +158,7 @@ mod orchestrator_tests {
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
                 query_model_version.clone(), ranker_model_version.clone()).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
-        users_request.k = Some(num_candidates as u32);
+        users_request.k = Some(num_candidates as u32); // returns num_candidates to be further scored by the ranker
 
         let ann_reqs = Request::new(users_request.clone());
         let results = harness.orchestrator
@@ -199,8 +197,15 @@ mod orchestrator_tests {
         let user_ids = get_most_frequent_users(slice, n_users).unwrap();
         let tmp_timestamps : Vec<i64> = vec![2524608000; n_users]; // for year 2050
 
-        let query_model_version = Some(VersionChoice::Version(1));
-        let ranker_model_version = Some(VersionChoice::Version(1));
+        let q_ver = 1;
+        let r_ver = 1;
+
+        let query_model_version = Some(VersionChoice::Version(q_ver));
+        let ranker_model_version = Some(VersionChoice::Version(r_ver));
+
+        let ranker_metadata =
+            harness.orchestrator.get_or_fetch_ranker_metadata(ranker_model_version.clone())
+                .await.expect("error fetching ranker metadata");
 
         let users_req: UsersRequest = harness.orchestrator.get_users_request(
             &user_ids, &tmp_timestamps, query_model_version, ranker_model_version)
@@ -219,7 +224,6 @@ mod orchestrator_tests {
         let mid_points: Vec<usize> = user_histories.iter()
             .map(|mapentry| mapentry.timestamps.len()/2).collect();
 
-
         let mock_single_request = UsersRequest {
             user_ids: vec![user_ids[0]],
             genders: vec![users_req.genders[0].to_string()],
@@ -228,8 +232,8 @@ mod orchestrator_tests {
             timestamps: vec![user_histories[0].timestamps[mid_points[0]]],
             n_users: 1,
             k : None,
-            query_model_version: Some(1),
-            ranker_model_version: Some(1)
+            query_model_version: Some(q_ver),
+            ranker_model_version: Some(r_ver)
         };
 
         let tonic_req = tonic::Request::new(mock_single_request);
@@ -241,13 +245,11 @@ mod orchestrator_tests {
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();
 
-        assert_eq!(harness.orchestrator.ranker_top_k as u32, ranked_movies.k);
         assert_eq!(ranked_movies.user_ids.len(), 1);
-        assert_eq!(ranked_movies.scores.len(), 1 * harness.orchestrator.ranker_top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), 1 * harness.orchestrator.ranker_top_k);
+        assert_eq!(ranked_movies.scores.len(), 1 * ranker_metadata.top_k);
+        assert_eq!(ranked_movies.movie_ids.len(), 1 * ranker_metadata.top_k);
 
         assert_eq!(user_ids[0], ranked_movies.user_ids[0]);
-
 
         // ================================
         let mock_batch_request = UsersRequest {
@@ -257,7 +259,7 @@ mod orchestrator_tests {
             ages: vec![users_req.ages[0], users_req.ages[1]],
             timestamps: vec![user_histories[0].timestamps[mid_points[0]], user_histories[1].timestamps[mid_points[1]]],
             n_users: 2,
-            k : None,
+            k : Some(ranker_metadata.top_k as u32),
             query_model_version: Some(1),
             ranker_model_version: Some(1)
         };
@@ -271,10 +273,10 @@ mod orchestrator_tests {
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();
 
-        assert_eq!(harness.orchestrator.ranker_top_k as u32, ranked_movies.k);
+        assert_eq!(ranker_metadata.top_k as u32, ranked_movies.k);
         assert_eq!(ranked_movies.user_ids.len(), user_ids.len());
-        assert_eq!(ranked_movies.scores.len(), user_ids.len() * harness.orchestrator.ranker_top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), user_ids.len() * harness.orchestrator.ranker_top_k);
+        assert_eq!(ranked_movies.scores.len(), user_ids.len() * ranker_metadata.top_k);
+        assert_eq!(ranked_movies.movie_ids.len(), user_ids.len() * ranker_metadata.top_k);
 
         println!("Got {} recommendations!", ranked_movies.movie_ids.len());
         for i in 0..ranked_movies.movie_ids.len() {

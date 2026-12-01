@@ -48,7 +48,6 @@ impl TestHarness {
         let ranker_uri = config.ranker_uri.clone();
         let candidate_uri = config.candidate_uri.clone();
         let ranker_n_local_devices = config.ranker_n_local_devices;
-        let _top_k = config.ranker_top_k;
         let user_db_path: PathBuf = config.user_db_path.clone();
         let persisted_index_path : PathBuf = config.persisted_index_path.clone();
         let _params_json_uri : String = config.params_json_path;

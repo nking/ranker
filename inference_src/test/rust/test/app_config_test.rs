@@ -32,7 +32,6 @@ mod app_config_tests {
               "user_db_path":"../../../src/test/resources/data/users.bin",
               "movies_path": "../../../src/test/resources/data/movies.parquet",
               "ranker_n_local_devices": 1,
-              "ranker_top_k": 20,
               "persisted_index_path": "../..//target/movie_embeddings_indexer",
               "query_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/query/",
               "candidate_models_path": "../../../src/test/resources/model_repositories/saved_model_formats/bi-encoder/candidate/",
@@ -49,7 +48,6 @@ mod app_config_tests {
 
         let config = AppConfig::load_from_file(temp_file.path().to_str().unwrap()).unwrap();
 
-        assert_eq!(config.ranker_top_k, 20);
         assert_eq!(config.ranker_n_local_devices, 1);
         assert_eq!(config.ratings_uris.len(), 6);
         assert_eq!(config.server_addr.port(), 50051);
@@ -59,7 +57,6 @@ mod app_config_tests {
     pub fn test_default_config() {
         let config_path = get_config_json_uri();
         let config = AppConfig::load_from_file(&config_path).unwrap();
-        assert_eq!(config.ranker_top_k, 20);
         assert_eq!(config.ranker_n_local_devices, 1);
         assert_eq!(config.ratings_uris.len(), 6);
         assert_eq!(config.server_addr.port(), 50051);

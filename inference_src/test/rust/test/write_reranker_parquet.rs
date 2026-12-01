@@ -250,7 +250,6 @@ mod write_reranker_parquet {
     async fn run_write_inference_parquet(split: Split, use_full: bool) -> TestResult {
         let harness = Harness::new(split, use_full, true).await;
 
-        let ranker_top_k = harness.orchestrator.ranker_top_k;
         let query_model_version = Some(VersionChoice::Version(harness.q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(harness.r_ver as i64));
 
@@ -259,6 +258,8 @@ mod write_reranker_parquet {
             .get_or_fetch_ranker_metadata(ranker_model_version.clone())
             .await
             .expect("Error while getting ranker metadata");
+
+        let ranker_top_k = ranker_metadata.top_k;
 
         let out_features = ranker_metadata.out_features;
 
@@ -459,6 +460,7 @@ mod write_reranker_parquet {
 
         let num_candidates = ranker_metadata.num_candidates;
         let ranker_top_k = ranker_metadata.top_k;
+
         let out_features = ranker_metadata.out_features;
 
         let ranker_batch_size = harness

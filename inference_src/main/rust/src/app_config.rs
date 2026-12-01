@@ -50,10 +50,6 @@ pub struct AppConfig {
     #[arg(long, env = "RANKER_N_LOCAL_DEVICES",  default_value_t = 1)]
     pub ranker_n_local_devices : usize,
 
-    // the number of candidates to choose from the ANN search and to rank
-    #[arg(long, env = "RANKER_TOP_K", default_value_t = 20)]
-    pub ranker_top_k : usize,
-
     // path to use for the ANN embeddings indexer persistence.  the directory of the file must
     // already exist and be writable by this app
     #[arg(long, env = "PERSISTED_INDEX_PATH", default_value = "../../target/movie_embeddings_indexer")]

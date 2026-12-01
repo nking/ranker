@@ -34,8 +34,6 @@ pub struct Orchestrator {
     #[allow(dead_code)]
     ranker_n_local_devices : usize,
     persisted_index_path: PathBuf,
-    pub ranker_top_k: usize, // the number of movie_ids that inference will return for a user
-    pub reranker_top_k: usize, // the number of movie_ids that inference will return for a user
 }
 
 impl Orchestrator {
@@ -46,8 +44,9 @@ impl Orchestrator {
     /// * `query_uri`: endpoint uri of the deployed twotower query model
     /// * `ranker_uri`: endpoint uri of the deployed graphranker model
     /// * `reranker_uri`: endpoint uri of the deployed qwen-reranker model
-    /// * `query_metadata_uri`: uri for the query model metadata and hyperparameters json file for version 1 query model
-    /// * `ranker_metadata_uri`: uri for the ranker model metadata json file for version 1 query model
+    /// * `query_metadata_uri`: uri for the query models metadata and hyperparameters json file s
+    /// * `ranker_metadata_uri`: uri for the ranker models metadata json file s
+    /// *  reranker_metadata_uri`: uri for the rernker models metadata json files
     /// * `movie_embeddings_uri`: uri to the movie_embeddings parquet file
     /// * `ratings_uris`: Vector of ratings file uris usad to construct user histories
     /// * `ranker_n_local_devices`:
@@ -113,8 +112,6 @@ impl Orchestrator {
             user_db: user_db,
             ranker_n_local_devices: ranker_n_local_devices,
             persisted_index_path: persisted_index_path.as_ref().to_path_buf(),
-            ranker_top_k: ranker_metadata.top_k,
-            reranker_top_k: reranker_metadata.eval_top_k
         })
     }
 
@@ -479,14 +476,15 @@ impl Orchestrator {
         let num_candidates = ranker_metadata.num_candidates;
 
         let (top_movie_ids, top_scores) = get_top_k_desc_scores(
-            & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates, self.ranker_top_k
+            & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates,
+            ranker_metadata.top_k
         );
 
         Ok(Response::new( RankedMovies{
             user_ids: user_ids,
             movie_ids: top_movie_ids,
             scores: top_scores,
-            k: self.ranker_top_k as u32,
+            k: ranker_metadata.top_k as u32,
         }))
     }
 
@@ -529,14 +527,14 @@ impl Orchestrator {
         let num_candidates = ranker_metadata.num_candidates;
 
         let (top_movie_ids, top_scores) = get_top_k_desc_scores(
-            & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates, self.ranker_top_k
+            & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates, ranker_metadata.top_k
         );
 
         Ok(Response::new( RankedMovies{
             user_ids: user_ids,
             movie_ids: top_movie_ids,
             scores: top_scores,
-            k: self.ranker_top_k as u32,
+            k: ranker_metadata.top_k as u32,
         }))
     }
 
@@ -603,13 +601,13 @@ impl Orchestrator {
             n_users,
             & mut ranked_movies_and_reprs.movie_ids, &mut ranked_movies_and_reprs.scores,
             & mut ranked_movies_and_reprs.cand_reprs,
-            num_candidates, self.ranker_top_k, out_features
+            num_candidates, ranker_metadata.top_k, out_features
         );
 
         debug_assert_eq!(user_ids.len(), n_users);
-        debug_assert_eq!(top_movie_ids.len(), self.ranker_top_k * n_users);
-        debug_assert_eq!(top_scores.len(), self.ranker_top_k * n_users);
-        debug_assert_eq!(top_cand_repr.len(), self.ranker_top_k * n_users * out_features);
+        debug_assert_eq!(top_movie_ids.len(), ranker_metadata.top_k * n_users);
+        debug_assert_eq!(top_scores.len(), ranker_metadata.top_k * n_users);
+        debug_assert_eq!(top_cand_repr.len(), ranker_metadata.top_k * n_users * out_features);
         debug_assert_eq!(ranked_movies_and_reprs.user_reprs.len(), n_users  * out_features);
 
         Ok(Response::new( RankedMoviesAndRepr {
@@ -618,7 +616,7 @@ impl Orchestrator {
             scores: top_scores,
             user_reprs: ranked_movies_and_reprs.user_reprs,
             cand_reprs: top_cand_repr,
-            k: self.ranker_top_k as u32,
+            k: ranker_metadata.top_k as u32,
         }))
     }
 
@@ -662,6 +660,7 @@ impl Orchestrator {
         let ranker_batch_size = ranker_metadata.batch_size;
         let num_candidates = ranker_metadata.num_candidates;
         let out_features = ranker_metadata.out_features;
+        let ranker_top_k = ranker_metadata.top_k;
 
         let query_model_version_choice: Option<VersionChoice> = match user_reqs.query_model_version {
             Some(v) => Some(VersionChoice::Version(v)),
@@ -674,8 +673,8 @@ impl Orchestrator {
             .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
 
         let mut final_user_ids: Vec<i32> = Vec::with_capacity(n_users);
-        let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * self.ranker_top_k);
-        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * self.ranker_top_k);
+        let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
+        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * ranker_top_k);
         let mut final_user_reprs: Vec<f32> = Vec::with_capacity(n_users * out_features);
         let mut final_cand_reprs: Vec<f32> = Vec::with_capacity(n_users * num_candidates * out_features);
 
@@ -754,13 +753,13 @@ impl Orchestrator {
                 &ranked_movies_and_reprs.scores,
                 &ranked_movies_and_reprs.cand_reprs,
                 num_candidates,
-                self.ranker_top_k,
+                ranker_top_k,
                 out_features,
             );
 
-            debug_assert_eq!(top_movie_ids.len(), self.ranker_top_k * n_users_i);
-            debug_assert_eq!(top_scores.len(), self.ranker_top_k * n_users_i);
-            debug_assert_eq!(top_cand_repr.len(), self.ranker_top_k * n_users_i * out_features);
+            debug_assert_eq!(top_movie_ids.len(), ranker_top_k * n_users_i);
+            debug_assert_eq!(top_scores.len(), ranker_top_k * n_users_i);
+            debug_assert_eq!(top_cand_repr.len(), ranker_top_k * n_users_i * out_features);
             debug_assert_eq!(ranked_movies_and_reprs.user_reprs.len(), n_users_i  * out_features);
 
             final_user_ids.extend_from_slice(&ranked_movies_and_reprs.user_ids);
@@ -777,7 +776,7 @@ impl Orchestrator {
             scores: final_scores,
             user_reprs: final_user_reprs,
             cand_reprs: final_cand_reprs,
-            k: self.ranker_top_k as u32,
+            k: ranker_top_k as u32,
         }))
     }
 
@@ -1089,7 +1088,7 @@ impl RecommenderService for Orchestrator {
                 ages : user_reqs.ages[i0..i1].to_vec(),
                 timestamps : user_reqs.timestamps[i0..i1].to_vec(),
                 n_users : (i1 - i0) as u32,
-                k : None, // defaults to num_candidates of ranker model.  could set it to query model k_retrieval
+                k : Some(ranker_metadata.top_k as u32), // defaults to num_candidates of ranker model.  could set it to query model k_retrieval
                 query_model_version: user_reqs.query_model_version,
                 ranker_model_version: user_reqs.ranker_model_version
             };
@@ -1105,7 +1104,7 @@ impl RecommenderService for Orchestrator {
             user_ids: user_reqs.user_ids,
             movie_ids: final_candidate_ids,
             scores: final_scores,
-            k: self.ranker_top_k as u32
+            k: ranker_metadata.top_k as u32
         }))
     }
 
@@ -1146,7 +1145,7 @@ impl RecommenderService for Orchestrator {
             return self._predict_diagnostic(Request::new(user_reqs.clone())).await;
         }
 
-        let top_k = self.ranker_top_k;
+        let top_k = ranker_metadata.top_k;
 
         // reserve response arrays:
         let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
@@ -1178,8 +1177,8 @@ impl RecommenderService for Orchestrator {
             let resp_i = self._predict_diagnostic(Request::new(req_i)).await?;
             let ranked_movies_i = resp_i.into_inner();
 
-            debug_assert_eq!(ranked_movies_i.k as usize, self.ranker_top_k);
-            debug_assert_eq!(ranked_movies_i.movie_ids.len(), _n_users * self.ranker_top_k);
+            debug_assert_eq!(ranked_movies_i.k as usize, top_k);
+            debug_assert_eq!(ranked_movies_i.movie_ids.len(), _n_users * top_k);
 
             final_candidate_ids.extend(ranked_movies_i.movie_ids);
             final_scores.extend(ranked_movies_i.scores);
