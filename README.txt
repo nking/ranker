@@ -337,6 +337,42 @@ Running k8s/kind/KFP scripts:
   or 
   python3 run_app_trainer_kfp.sh  
 
+---------------------------------------------------------------------------------------
+Training the model after training the TowTowerDNN in recommender_systems github project
+---------------------------------------------------------------------------------------
+(1) train on kaggle using the notebook
+    https://www.kaggle.com/code/nicholeasuniquename/ranker-cross-encoder-w-gatv2/
+    download outputs to a local directory an upzip them
+(2) view plotting curves
+    edit export_src/test/python/movie_lens_ranker_export/test_plot_training_curves.py
+    for the local trained directory
+    note that you'll have to a conda environment with tf activated.
+    run the script and it will produce the train, val, test pngs for a first
+    look at the model fits.
+(3)  if the model looks good, export it to ./bin/savedmodels/1
+     edit for input path and run export_src/test/python/movie_lens_ranker_export/test_export.py
+(4)  copy the directory  ./bin/savedmodels/1 recursively to
+      src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/<next_version_number>
+(5) run post training analysis
+    use the deploy/compose scripts to serve the models:
+        docker compose --project-directory . -f deploy/compose/docker-compose-TFS.yaml up -d
+        docker compose --project-directory . -f deploy/compose/docker-compose-TFS-candidate.yaml up -d
+        docker compose --project-directory . -f deploy/compose/docker-compose-reranker-cpu.yaml up -d
+    edit r_ver in method test_analysis of inference_src/test/rust/test/post_training_analysis.rs
+    and run that script
+    output will be to directory ./bin/post_training_analysis_q01_r0<your_version_number>
+(6) to compare to a previous model,
+     edit the version variables at the top of method test_compare_two_runs
+        is inference_src/test/rust/test/compare_post_training_analysis.rs
+(7) write the inputs needed for reranker model:
+    modify r_ver in the new method of the impl of Harness in script
+    inference_src/test/rust/test/write_reranker_parquet.rs
+    and run the script.
+    it writes output to ./bin/
+    then run ./copy_to_reranker.sh
+    to copy those files to the reranker directory
+    (assuming that reranker is located ../reranker, that is, next to this directory)
+
 -----------------------------------------------------------------------
 Building the rust py03 bindings reranker prompt wheel
 -----------------------------------------------------
