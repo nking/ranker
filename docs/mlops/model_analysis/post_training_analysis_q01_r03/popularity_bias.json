@@ -1,0 +1,62 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "NICHE EXPLORATION (ranker_20): The model actively suppresses popularity, surfacing items 38.1% less popular than organic consumption.",
+      "POWER USER PENALTY (ranker_20): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "metrics": {
+      "pop_bias_delta_mean_k_20_ranker_20": -327.5341871786515,
+      "pop_bias_delta_mean_k_20_user_tier_0_ranker_20": -235.90486600324007,
+      "pop_bias_delta_mean_k_20_user_tier_1_ranker_20": -342.96359240491415,
+      "pop_bias_delta_mean_k_20_user_tier_2_ranker_20": -377.96807231723966,
+      "pop_bias_hist_mean_ranker_20": 860.7817637092637,
+      "pop_bias_hist_mean_user_tier_0_ranker_20": 689.4017171482783,
+      "pop_bias_hist_mean_user_tier_1_ranker_20": 884.070325975649,
+      "pop_bias_hist_mean_user_tier_2_ranker_20": 973.0527959877298,
+      "pop_bias_rec_mean_k_20_ranker_20": 533.2475765306123,
+      "pop_bias_rec_mean_k_20_user_tier_0_ranker_20": 453.4968511450382,
+      "pop_bias_rec_mean_k_20_user_tier_1_ranker_20": 541.1067335707348,
+      "pop_bias_rec_mean_k_20_user_tier_2_ranker_20": 595.08472367049
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "NICHE EXPLORATION (retrieval_ann_100): The model actively suppresses popularity, surfacing items 70.0% less popular than organic consumption.",
+      "POWER USER PENALTY (retrieval_ann_100): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "metrics": {
+      "pop_bias_delta_mean_k_100_retrieval_ann_100": -602.4739026417599,
+      "pop_bias_delta_mean_k_100_user_tier_0_retrieval_ann_100": -470.68962745362177,
+      "pop_bias_delta_mean_k_100_user_tier_1_retrieval_ann_100": -621.9205655353771,
+      "pop_bias_delta_mean_k_100_user_tier_2_retrieval_ann_100": -683.8494800336109,
+      "pop_bias_hist_mean_retrieval_ann_100": 860.7817637092637,
+      "pop_bias_hist_mean_user_tier_0_retrieval_ann_100": 689.4017171482782,
+      "pop_bias_hist_mean_user_tier_1_retrieval_ann_100": 884.070325975649,
+      "pop_bias_hist_mean_user_tier_2_retrieval_ann_100": 973.0527959877297,
+      "pop_bias_rec_mean_k_100_retrieval_ann_100": 258.3078610675039,
+      "pop_bias_rec_mean_k_100_user_tier_0_retrieval_ann_100": 218.71208969465647,
+      "pop_bias_rec_mean_k_100_user_tier_1_retrieval_ann_100": 262.1497604402719,
+      "pop_bias_rec_mean_k_100_user_tier_2_retrieval_ann_100": 289.2033159541189
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "NICHE EXPLORATION (retrieval_ann_20): The model actively suppresses popularity, surfacing items 64.9% less popular than organic consumption.",
+      "POWER USER PENALTY (retrieval_ann_20): Power users (Tier 0) experience significantly worse popularity bias than Light users (Tier 2). The model ignores their rich histories and defaults to blockbusters."
+    ],
+    "metrics": {
+      "pop_bias_delta_mean_k_20_retrieval_ann_20": -558.8815184188398,
+      "pop_bias_delta_mean_k_20_user_tier_0_retrieval_ann_20": -421.27013317881256,
+      "pop_bias_delta_mean_k_20_user_tier_1_retrieval_ann_20": -579.8167002067919,
+      "pop_bias_delta_mean_k_20_user_tier_2_retrieval_ann_20": -641.830376801077,
+      "pop_bias_hist_mean_retrieval_ann_20": 860.7817637092637,
+      "pop_bias_hist_mean_user_tier_0_retrieval_ann_20": 689.4017171482781,
+      "pop_bias_hist_mean_user_tier_1_retrieval_ann_20": 884.070325975649,
+      "pop_bias_hist_mean_user_tier_2_retrieval_ann_20": 973.0527959877298,
+      "pop_bias_rec_mean_k_20_retrieval_ann_20": 301.90024529042387,
+      "pop_bias_rec_mean_k_20_user_tier_0_retrieval_ann_20": 268.1315839694656,
+      "pop_bias_rec_mean_k_20_user_tier_1_retrieval_ann_20": 304.2536257688572,
+      "pop_bias_rec_mean_k_20_user_tier_2_retrieval_ann_20": 331.2224191866528
+    }
+  }
+}

@@ -1,0 +1,107 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "HEALTHY BIAS at_20 (ranker_20): Gini is 0.84. The model successfully balances mainstream relevance with catalog exploration.",
+      "MODERATE TAIL at_20 (ranker_20): The bottom 80% captures 8.6% of traffic.",
+      "DIVERSE HEAD at_20 (ranker_20): The top 10% consume 70.3% of slots, leaving plenty of room for the torso/tail.",
+      "USER PERSONALIZATION at_20 (ranker_20): Power users exhibit lower Gini (more diverse slates) than light users, successfully leveraging rich interaction histories."
+    ],
+    "metrics": {
+      "coverage_at_20_full_ranker_20": 0.46149884110224054,
+      "coverage_at_20_movie_tier_0_ranker_20": 0.7332155477031802,
+      "coverage_at_20_movie_tier_1_ranker_20": 0.591283863368669,
+      "coverage_at_20_movie_tier_2_ranker_20": 0.23038912909203213,
+      "coverage_at_20_user_tier_0_movie_tier_0_ranker_20": 0.6360424028268551,
+      "coverage_at_20_user_tier_0_movie_tier_1_ranker_20": 0.5170789163722026,
+      "coverage_at_20_user_tier_0_movie_tier_2_ranker_20": 0.18159357628165534,
+      "coverage_at_20_user_tier_0_ranker_20": 0.39454030388874584,
+      "coverage_at_20_user_tier_1_movie_tier_0_ranker_20": 0.715547703180212,
+      "coverage_at_20_user_tier_1_movie_tier_1_ranker_20": 0.5453474676089517,
+      "coverage_at_20_user_tier_1_movie_tier_2_ranker_20": 0.1692402717726992,
+      "coverage_at_20_user_tier_1_ranker_20": 0.41334020087561163,
+      "coverage_at_20_user_tier_2_movie_tier_0_ranker_20": 0.6802120141342756,
+      "coverage_at_20_user_tier_2_movie_tier_1_ranker_20": 0.41813898704358066,
+      "coverage_at_20_user_tier_2_movie_tier_2_ranker_20": 0.07844348363187152,
+      "coverage_at_20_user_tier_2_ranker_20": 0.31470512490342517,
+      "gini_at_20_full_ranker_20": 0.8406474747429826,
+      "gini_at_20_movie_tier_0_ranker_20": 0.6386614316192487,
+      "gini_at_20_movie_tier_1_ranker_20": 0.7713869606484465,
+      "gini_at_20_movie_tier_2_ranker_20": 0.9167997578425078,
+      "gini_at_20_user_tier_0_ranker_20": 0.8365488486709536,
+      "gini_at_20_user_tier_1_ranker_20": 0.8472457451015194,
+      "gini_at_20_user_tier_2_ranker_20": 0.8703125062939789,
+      "lorenz_at_20_bottom_80_share_ranker_20": 0.08603806907378336,
+      "lorenz_at_20_top_10_share_ranker_20": 0.7029925431711146
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "HEALTHY BIAS at_100 (retrieval_ann_100): Gini is 0.69. The model successfully balances mainstream relevance with catalog exploration.",
+      "STRONG TAIL at_100 (retrieval_ann_100): The bottom 80% captures 31.0% of traffic, indicating excellent long-tail surfacing capability.",
+      "DIVERSE HEAD at_100 (retrieval_ann_100): The top 10% consume 44.0% of slots, leaving plenty of room for the torso/tail.",
+      "UNIFORM COHORTS at_100 (retrieval_ann_100): Light and Power users experience roughly the same level of catalog concentration."
+    ],
+    "metrics": {
+      "coverage_at_100_full_retrieval_ann_100": 0.7221220705639969,
+      "coverage_at_100_movie_tier_0_retrieval_ann_100": 0.734982332155477,
+      "coverage_at_100_movie_tier_1_retrieval_ann_100": 0.6584216725559482,
+      "coverage_at_100_movie_tier_2_retrieval_ann_100": 0.7844348363187152,
+      "coverage_at_100_user_tier_0_movie_tier_0_retrieval_ann_100": 0.6431095406360424,
+      "coverage_at_100_user_tier_0_movie_tier_1_retrieval_ann_100": 0.5936395759717314,
+      "coverage_at_100_user_tier_0_movie_tier_2_retrieval_ann_100": 0.7374922791846819,
+      "coverage_at_100_user_tier_0_retrieval_ann_100": 0.6608292557301055,
+      "coverage_at_100_user_tier_1_movie_tier_0_retrieval_ann_100": 0.7173144876325088,
+      "coverage_at_100_user_tier_1_movie_tier_1_retrieval_ann_100": 0.6313309776207303,
+      "coverage_at_100_user_tier_1_movie_tier_2_retrieval_ann_100": 0.7411982705373688,
+      "coverage_at_100_user_tier_1_retrieval_ann_100": 0.6896729332989956,
+      "coverage_at_100_user_tier_2_movie_tier_0_retrieval_ann_100": 0.6855123674911661,
+      "coverage_at_100_user_tier_2_movie_tier_1_retrieval_ann_100": 0.5812720848056537,
+      "coverage_at_100_user_tier_2_movie_tier_2_retrieval_ann_100": 0.6911673872760964,
+      "coverage_at_100_user_tier_2_retrieval_ann_100": 0.6422868915786762,
+      "gini_at_100_full_retrieval_ann_100": 0.6886115260700447,
+      "gini_at_100_movie_tier_0_retrieval_ann_100": 0.6818664729521364,
+      "gini_at_100_movie_tier_1_retrieval_ann_100": 0.7219570725534985,
+      "gini_at_100_movie_tier_2_retrieval_ann_100": 0.6366849703638384,
+      "gini_at_100_user_tier_0_retrieval_ann_100": 0.7022847880662035,
+      "gini_at_100_user_tier_1_retrieval_ann_100": 0.6897381660577391,
+      "gini_at_100_user_tier_2_retrieval_ann_100": 0.7078320381051919,
+      "lorenz_at_100_bottom_80_share_retrieval_ann_100": 0.30978806907378337,
+      "lorenz_at_100_top_10_share_retrieval_ann_100": 0.44037087912087913
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "HEALTHY BIAS at_20 (retrieval_ann_20): Gini is 0.83. The model successfully balances mainstream relevance with catalog exploration.",
+      "MODERATE TAIL at_20 (retrieval_ann_20): The bottom 80% captures 9.6% of traffic.",
+      "DIVERSE HEAD at_20 (retrieval_ann_20): The top 10% consume 66.7% of slots, leaving plenty of room for the torso/tail.",
+      "UNIFORM COHORTS at_20 (retrieval_ann_20): Light and Power users experience roughly the same level of catalog concentration."
+    ],
+    "metrics": {
+      "coverage_at_20_full_retrieval_ann_20": 0.4445016739634303,
+      "coverage_at_20_movie_tier_0_retrieval_ann_20": 0.5176678445229682,
+      "coverage_at_20_movie_tier_1_retrieval_ann_20": 0.42285041224970554,
+      "coverage_at_20_movie_tier_2_retrieval_ann_20": 0.4416306361951822,
+      "coverage_at_20_user_tier_0_movie_tier_0_retrieval_ann_20": 0.37809187279151946,
+      "coverage_at_20_user_tier_0_movie_tier_1_retrieval_ann_20": 0.3474676089517079,
+      "coverage_at_20_user_tier_0_movie_tier_2_retrieval_ann_20": 0.3705991352686844,
+      "coverage_at_20_user_tier_0_retrieval_ann_20": 0.3615761009528715,
+      "coverage_at_20_user_tier_1_movie_tier_0_retrieval_ann_20": 0.49469964664310956,
+      "coverage_at_20_user_tier_1_movie_tier_1_retrieval_ann_20": 0.39693757361601884,
+      "coverage_at_20_user_tier_1_movie_tier_2_retrieval_ann_20": 0.39283508338480544,
+      "coverage_at_20_user_tier_1_retrieval_ann_20": 0.40947720834406387,
+      "coverage_at_20_user_tier_2_movie_tier_0_retrieval_ann_20": 0.4469964664310954,
+      "coverage_at_20_user_tier_2_movie_tier_1_retrieval_ann_20": 0.3462897526501767,
+      "coverage_at_20_user_tier_2_movie_tier_2_retrieval_ann_20": 0.31809759110562075,
+      "coverage_at_20_user_tier_2_retrieval_ann_20": 0.3492145248519186,
+      "gini_at_20_full_retrieval_ann_20": 0.8297584346046507,
+      "gini_at_20_movie_tier_0_retrieval_ann_20": 0.7878190497852902,
+      "gini_at_20_movie_tier_1_retrieval_ann_20": 0.8299086465455554,
+      "gini_at_20_movie_tier_2_retrieval_ann_20": 0.8244528739336323,
+      "gini_at_20_user_tier_0_retrieval_ann_20": 0.8409863507597217,
+      "gini_at_20_user_tier_1_retrieval_ann_20": 0.8320263465511566,
+      "gini_at_20_user_tier_2_retrieval_ann_20": 0.8461187868189377,
+      "lorenz_at_20_bottom_80_share_retrieval_ann_20": 0.09638932496075353,
+      "lorenz_at_20_top_10_share_retrieval_ann_20": 0.6667582417582418
+    }
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (ranker_20): The retrieval distribution is moderately right-skewed (Skewness: 3.3). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.50)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_20_ranker_20": 167.2332810047096,
+      "hub_exposure_mean_nk_k_20_user_tier_0_ranker_20": 149.23902671755727,
+      "hub_exposure_mean_nk_k_20_user_tier_1_ranker_20": 169.8858044674652,
+      "hub_exposure_mean_nk_k_20_user_tier_2_ranker_20": 178.35354535974972,
+      "hub_exposure_mean_sim_k_20_ranker_20": 0.3079174800211082,
+      "hubness_centroid_corr_k_20_ranker_20": 0.4974978035902408,
+      "hubness_max_nk_k_20_ranker_20": 527.0,
+      "hubness_skewness_k_20_ranker_20": 3.281591353990932
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "HEALTHY LATENT SPACE (retrieval_ann_100): Skewness is low (1.8), indicating recommendation volume is naturally distributed without geometric black holes."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_100_retrieval_ann_100": 399.82915227629513,
+      "hub_exposure_mean_nk_k_100_user_tier_0_retrieval_ann_100": 396.63073473282446,
+      "hub_exposure_mean_nk_k_100_user_tier_1_retrieval_ann_100": 398.4426999028812,
+      "hub_exposure_mean_nk_k_100_user_tier_2_retrieval_ann_100": 407.7902502606882,
+      "hub_exposure_mean_sim_k_100_retrieval_ann_100": 0.23009159960879882,
+      "hubness_centroid_corr_k_100_retrieval_ann_100": 0.6575294695253436,
+      "hubness_max_nk_k_100_retrieval_ann_100": 1077.0,
+      "hubness_skewness_k_100_retrieval_ann_100": 1.7902915343513015
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "MODERATE HUBNESS (retrieval_ann_20): The retrieval distribution is moderately right-skewed (Skewness: 3.1). A handful of items are dominating slates, but they are not strictly tied to the global user centroid (r=0.53)."
+    ],
+    "metrics": {
+      "hub_exposure_mean_nk_k_20_retrieval_ann_20": 153.13445839874413,
+      "hub_exposure_mean_nk_k_20_user_tier_0_retrieval_ann_20": 150.3384541984733,
+      "hub_exposure_mean_nk_k_20_user_tier_1_retrieval_ann_20": 152.89648753641956,
+      "hub_exposure_mean_nk_k_20_user_tier_2_retrieval_ann_20": 156.95646506777894,
+      "hub_exposure_mean_sim_k_20_retrieval_ann_20": 0.3153133174456373,
+      "hubness_centroid_corr_k_20_retrieval_ann_20": 0.5335876288209548,
+      "hubness_max_nk_k_20_retrieval_ann_20": 478.0,
+      "hubness_skewness_k_20_retrieval_ann_20": 3.111236646061931
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "cross_metric_conclusions": [
+    "FUNNEL RETENTION: Shrinking the candidate pool from 100 to 20 retains 29.1% of the recall (Recall drops from 10.75% to 3.12%).",
+    "SURFACING SPEED LIFT: The Ranker improved MRR@20 by 97.4% (from 0.05 to 0.09). The Cross-Encoder successfully pushes the first relevant item much closer to rank 1.",
+    "RANKER LIFT: The Ranker improved NDCG@20 by 94.5% over pure retrieval. The Cross-Encoder is successfully refining the candidate slates.",
+    "SUCCESSFUL FILTERING: The Ranker aggressively filtered out 75.2% of the Retriever's items, resulting in a positive NDCG lift of 94.5%. It successfully separated the signal from the ANN's noise.",
+    "RANKER DIAGNOSIS (ORGANIC BIAS): The Ranker exhibits high popularity bias (Gini: 0.84), but it is NOT driven by geometric hubness (r=0.03). The model is intentionally favoring popular items based on interaction data.",
+    "MODERATE ITEM COLD-START DROP (RETRIEVER): Replacing 501 test movies with OOV=0 phantom items retains 81.0% of warm Recall@100 (8.71% vs 10.75%). The Candidate Tower relies partially on memorized movie ID embeddings.",
+    "ITEM COLD-START RANKER LIFT: Even with OOV=0 phantom movies in the candidate pool, the Ranker improves NDCG@20 by 85.5% (and MRR@20 by 97.3%) over pure retrieval. The GATv2 graph attention effectively scores cold-start item embeddings against user history.",
+    "STRONG DEMOGRAPHIC COLD-START (USER RETRIEVER): With user_id=0 (OOV), demographic features alone (age, gender, occupation) retain 83.5% of warm Recall@100 (8.97% vs 10.75%, 3.5x random baseline).",
+    "ZERO-HISTORY GRAPH RANKER LIFT: Even when cold-start users have an empty watch history in the GATv2 subgraph, the Ranker improves NDCG@20 by 64.9% (and MRR@20 by 96.9%) over pure retrieval.",
+    "POWER USER HISTORY ABLATION: Stripping Power Users (Tier 0) of their interaction history and user ID reduces Ranker Recall@20 from 5.17% to 4.11% (confirming that learned history + ID provides a +25.9% relative lift over raw demographics).",
+    "COLD-START BOTTLENECK (ITEM SIDE): End-to-end Ranker NDCG@20 retention is significantly lower for Cold-Start Movies (74.6% of warm) than Cold-Start Users (93.5% of warm). Enriching item content features (e.g., plot/synopsis embeddings, cast, tags) is the highest-leverage priority."
+  ]
+}

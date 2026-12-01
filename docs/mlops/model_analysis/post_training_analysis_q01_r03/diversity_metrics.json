@@ -1,0 +1,49 @@
+{
+  "ranker_20": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (ranker_20): Global Inter-list Diversity is 98.21%. The model successfully delivers highly unique slates customized to individual users.",
+      "HIGH BREADTH (ranker_20): Intra-list Diversity is high (0.45), indicating slates feature a wide variety of semantic genres/topics."
+    ],
+    "metrics": {
+      "interlist_diversity_mean_k_20_ranker_20": 0.9820927904016172,
+      "interlist_diversity_mean_k_20_user_tier_0_ranker_20": 0.9842744087352312,
+      "interlist_diversity_mean_k_20_user_tier_1_ranker_20": 0.9817877214060066,
+      "interlist_diversity_mean_k_20_user_tier_2_ranker_20": 0.9806913536068451,
+      "intralist_diversity_mean_k_20_ranker_20": 0.44916955007825815,
+      "intralist_diversity_mean_k_20_user_tier_0_ranker_20": 0.4922902468928505,
+      "intralist_diversity_mean_k_20_user_tier_1_ranker_20": 0.4421368838530283,
+      "intralist_diversity_mean_k_20_user_tier_2_ranker_20": 0.42469970201573726
+    }
+  },
+  "retrieval_ann_100": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (retrieval_ann_100): Global Inter-list Diversity is 95.46%. The model successfully delivers highly unique slates customized to individual users.",
+      "HIGH BREADTH (retrieval_ann_100): Intra-list Diversity is high (0.48), indicating slates feature a wide variety of semantic genres/topics."
+    ],
+    "metrics": {
+      "interlist_diversity_mean_k_100_retrieval_ann_100": 0.954648504261896,
+      "interlist_diversity_mean_k_100_user_tier_0_retrieval_ann_100": 0.9558515061458089,
+      "interlist_diversity_mean_k_100_user_tier_1_retrieval_ann_100": 0.954628190524993,
+      "interlist_diversity_mean_k_100_user_tier_2_retrieval_ann_100": 0.953399289620553,
+      "intralist_diversity_mean_k_100_retrieval_ann_100": 0.47577924747700656,
+      "intralist_diversity_mean_k_100_user_tier_0_retrieval_ann_100": 0.510651067736173,
+      "intralist_diversity_mean_k_100_user_tier_1_retrieval_ann_100": 0.4678072985481576,
+      "intralist_diversity_mean_k_100_user_tier_2_retrieval_ann_100": 0.4633493023358262
+    }
+  },
+  "retrieval_ann_20": {
+    "automated_conclusions": [
+      "HIGH PERSONALIZATION (retrieval_ann_20): Global Inter-list Diversity is 98.29%. The model successfully delivers highly unique slates customized to individual users."
+    ],
+    "metrics": {
+      "interlist_diversity_mean_k_20_retrieval_ann_20": 0.9828961982527935,
+      "interlist_diversity_mean_k_20_user_tier_0_retrieval_ann_20": 0.9835342114569167,
+      "interlist_diversity_mean_k_20_user_tier_1_retrieval_ann_20": 0.9828775849282836,
+      "interlist_diversity_mean_k_20_user_tier_2_retrieval_ann_20": 0.9822589289321365,
+      "intralist_diversity_mean_k_20_retrieval_ann_20": 0.3207104999723194,
+      "intralist_diversity_mean_k_20_user_tier_0_retrieval_ann_20": 0.3635713293451571,
+      "intralist_diversity_mean_k_20_user_tier_1_retrieval_ann_20": 0.31111216903522126,
+      "intralist_diversity_mean_k_20_user_tier_2_retrieval_ann_20": 0.3047888055843758
+    }
+  }
+}

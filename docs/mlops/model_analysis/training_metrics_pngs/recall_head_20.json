@@ -1,13 +1,13 @@
 {
     "latest_train_step": 14,
-    "latest_train_value": 0.9522546529769897,
-    "latest_train_smoothed": 0.9476769806577698,
+    "latest_train_value": 0.9283819198608398,
+    "latest_train_smoothed": 0.929417708003258,
     "latest_val_step": 14,
-    "latest_val_value": 0.9307920336723328,
-    "latest_val_smoothed": 0.9306561289994423,
+    "latest_val_value": 0.8821294748783112,
+    "latest_val_smoothed": 0.8816150163827683,
     "latest_test_step": 15,
-    "latest_test_value": 0.9260226272522135,
-    "latest_test_smoothed": 0.9260226272522135,
+    "latest_test_value": 0.8820894030814476,
+    "latest_test_smoothed": 0.8820894030814476,
     "random_metric": 0.0051506567087303634,
     "ceiling": null
 }

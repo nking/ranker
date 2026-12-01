@@ -1,0 +1,10 @@
+{
+  "automated_conclusions": [
+    "MODERATE CHURN: The Ranker retains 24.8% of the Retriever's top items.",
+    "AGGRESSIVE RE-RANKING: The Ranker drastically scrambles the relative ordering of retrieved items (Spearman ρ = -0.07), proving it scores candidate items very differently than the ANN space."
+  ],
+  "metrics": {
+    "mean_overlap_at_20": 0.24758634222919906,
+    "mean_spearman_rho_at_20": -0.0689044764759051
+  }
+}
