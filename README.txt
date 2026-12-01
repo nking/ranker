@@ -369,7 +369,7 @@ Training the model after training the TowTowerDNN in recommender_systems github 
     inference_src/test/rust/test/write_reranker_parquet.rs
     and run the script.
     it writes output to ./bin/
-    then run ./copy_to_reranker.sh
+    then edit ./copy_to_reranker.sh for VER variable and run ./copy_to_reranker.sh
     to copy those files to the reranker directory
     (assuming that reranker is located ../reranker, that is, next to this directory)
 

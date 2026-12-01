@@ -10,6 +10,10 @@
 # Exit immediately if a command exits with a non-zero status, treat unset variables as errors
 set -euo pipefail
 
+#the model version directory name (e.g. "1" or "2", etc) trained and stored in
+# src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/<VER>
+VER="1"
+
 SRC_PATTERN="bin/reranker_*.parquet"
 BASE_DEST="../reranker"
 DEST_DIR="$BASE_DEST/src/test/resources/data"
@@ -38,6 +42,8 @@ mkdir -p "$DEST_DIR"
 # Copy files safely with verbose output
 echo "Found ${#src_files[@]} file(s). Copying to $DEST_DIR..."
 cp -v "${src_files[@]}" "$DEST_DIR/"
+
+cp -fv "./src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/$VER/assets.extra/training_hyperparameters.json" "$DEST_DIR/"
 
 SRC_PATTERN="bin/tiny3/reranker_*.parquet"
 DEST_DIR="$BASE_DEST/src/test/resources/data/tiny3"
