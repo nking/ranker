@@ -16,6 +16,7 @@ mod ranker_model_metadata_tests {
         let metadata = RankerModelMetadata::load_from_file(&config_path).unwrap();
         
         assert!(metadata.num_candidates > 0, "num_candidates should be populated");
+        assert!(metadata.top_k > 0, "top_k should be populated");
         assert!(metadata.embed_len > 0, "embed_len should be populated");
         assert!(metadata.max_history > 0, "max_history should be populated");
         assert!(metadata.max_edges > 0, "max_edges should be populated");
@@ -35,6 +36,7 @@ mod ranker_model_metadata_tests {
         let metadata = RankerModelMetadata::load_from_file(&config_path).unwrap();
 
         assert!(metadata.num_candidates > 0, "num_candidates should be populated");
+        assert!(metadata.top_k > 0, "top_k should be populated");
         assert!(metadata.embed_len > 0, "embed_len should be populated");
         assert!(metadata.max_history > 0, "max_history should be populated");
         assert!(metadata.max_edges > 0, "max_edges should be populated");

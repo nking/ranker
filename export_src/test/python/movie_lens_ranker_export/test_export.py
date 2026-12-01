@@ -64,7 +64,7 @@ class ExportTest(unittest.TestCase):
         num_candidates = restore_dict['config']['num_candidates']
 
         #TODO: refactor num_users to num_catalog_users and num_movies to num_catalog_movies throughout code
-        param_keys = {"max_history", "num_candidates", "embed_len",
+        param_keys = {"max_history", "num_candidates", "top_k", "embed_len",
                       #"num_catalog_users", "num_catalog_movies" ,
                       "git_commit_hash", "model_version", "trained_at_timestamp" }
         params = {key : restore_dict['config'][key] for key in param_keys}

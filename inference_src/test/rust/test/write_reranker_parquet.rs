@@ -448,7 +448,6 @@ mod write_reranker_parquet {
         // `mut` so `.take()` can move `Option` fields out without violating `impl Drop for Harness`
         let mut harness = Harness::new(split, use_full, false).await;
 
-        let ranker_top_k = harness.orchestrator.ranker_top_k;
         let query_model_version = Some(VersionChoice::Version(harness.q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(harness.r_ver as i64));
 
@@ -459,6 +458,7 @@ mod write_reranker_parquet {
             .expect("Error while getting ranker metadata");
 
         let num_candidates = ranker_metadata.num_candidates;
+        let ranker_top_k = ranker_metadata.top_k;
         let out_features = ranker_metadata.out_features;
 
         let ranker_batch_size = harness
@@ -597,7 +597,7 @@ mod write_reranker_parquet {
                 .recommendations
                 .take()
                 .expect("recommendations missing"),
-            num_candidates,
+            ranker_top_k,
             // MixedHard builds the Type 1-4 hard-negative pool before Stage-2 selects the
             // highest-scoring (hardest) negatives; WorstRecommended would pick easy negatives.
             SamplingStrategy::MixedHard,

@@ -195,6 +195,10 @@ def export_models(trained_model: GraphRanker, batch_size:int,
     out_features = model_dict['training_params']['out_dim']
     params['out_features'] = out_features
 
+    if "top_k" not in params:
+        if "training_params" in model_dict and "top_k" in model_dict["training_params"]:
+            params["top_k"] = model_dict["training_params"]["top_k"]
+
     jax_graph_comp_dict_batch = calc_number_jax_graph_components(batch_size,
         max_history, num_candidates, n_local_devices=n_local_devices)
 

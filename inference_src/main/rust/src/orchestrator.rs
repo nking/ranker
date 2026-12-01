@@ -91,13 +91,14 @@ impl Orchestrator {
         let ranker_ver = ranker_client.get_latest_model_version().await?;
         let ranker_metadata = ranker_client
             .get_or_fetch_metadata(Some(VersionChoice::Version(ranker_ver))).await?;
-        let num_candidates = ranker_metadata.num_candidates;
 
         let reranker_ver = reranker_client.get_latest_model_version().await?;
         let reranker_metadata = reranker_client
             .get_or_fetch_metadata(Some(reranker_ver)).await?;
 
-        let initial_searcher = Searcher::new(movie_embeddings_uri, num_candidates, &persisted_index_path)?;
+        // the ANN searcher finds ranker_num_candidates which are later scored and reduced to ranker_top_k
+        let initial_searcher = Searcher::new(movie_embeddings_uri,
+            ranker_metadata.num_candidates, &persisted_index_path)?;
 
         let user_history: UserHistory = build_user_history(&ratings_uris, 2048).await;
         let user_db : UserDb = UserDb::new(user_db_path).expect("Failed to initialize UserDb from binary path");
@@ -112,7 +113,7 @@ impl Orchestrator {
             user_db: user_db,
             ranker_n_local_devices: ranker_n_local_devices,
             persisted_index_path: persisted_index_path.as_ref().to_path_buf(),
-            ranker_top_k: num_candidates,
+            ranker_top_k: ranker_metadata.top_k,
             reranker_top_k: reranker_metadata.eval_top_k
         })
     }

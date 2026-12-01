@@ -31,6 +31,10 @@ pub struct RankerModelMetadata {
     #[arg(long, env = "NUM_CANDIDATES",  default_value_t = 70)]
     pub num_candidates : usize,
 
+    //the num_candidates are reduced to the top_k
+    #[arg(long, env = "TOP_K",  default_value_t = 70)]
+    pub top_k : usize,
+
     #[arg(long, env = "EMBED_LEN",  default_value_t = 16)]
     pub embed_len : usize,
 
