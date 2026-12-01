@@ -80,7 +80,8 @@ def get_or_create_mlflow_experiment(experiment_name:str):
 def extract_correct_vizier_param_types_dict(params:Union[ParameterDict, Dict]):
     config = {}
     int_keys = {"top_k", "num_layers", "num_heads","hidden_dim","max_history",
-        "num_candidates","out_dim","edge_embed_dim", "hpo_tier", "use_focal_loss", "use_ipw"}
+        "num_candidates","out_dim","edge_embed_dim", "hpo_tier", "use_focal_loss", "use_ipw",
+        "train_type2_skip_top_k"}
     for k, v in params.items():
         if k == "tier_weights":
             if isinstance(v, ndarray):

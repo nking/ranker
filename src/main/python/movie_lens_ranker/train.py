@@ -929,7 +929,7 @@ def build_model_optimizer_and_dataloaders(config:dict, rngs:nnx.Rngs) -> Dict[st
         num_epochs=config['num_epochs'],
         batch_size=config['batch_size'],
         seed=config.get('seed', 0),
-        train_type2_neg_ratio=config.get('train_type2_neg_ratio', 0.30),
+        train_type2_ratio=config.get('train_type2_neg_ratio', 0.30),
         train_type2_skip_top_k=config.get('train_type2_skip_top_k', 5)
     )
     

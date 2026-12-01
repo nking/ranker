@@ -64,7 +64,8 @@ def create_train_and_val_dataloaders(
         ratings_disliked_uris = ratings_train_disliked_uris,
         max_history=max_history, num_candidates=num_candidates,
         num_epochs=num_epochs, batch_size=batch_size, seed=seed,
-        type2_ratio=train_type2_ratio, type2_skip_top_k = train_type2_skip_top_k)
+        type2_ratio=train_type2_ratio,
+        type2_skip_top_k = train_type2_skip_top_k)
     
     val_dataloader = _create_dataloader(
         user_movie_embeddings = user_movie_embeddings,
