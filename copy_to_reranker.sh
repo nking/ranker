@@ -11,8 +11,8 @@
 set -euo pipefail
 
 #the model version directory name (e.g. "1" or "2", etc) trained and stored in
-# src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/<VER>
-VER="1"
+# src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/<Q_VER>
+VER="3"
 
 SRC_PATTERN="bin/reranker_*.parquet"
 BASE_DEST="../reranker"

@@ -45,7 +45,7 @@ impl Harness {
         println!("\n[SETUP]: Initializing test resource...");
 
         let q_ver: usize = 1;
-        let r_ver: usize = 1;
+        let r_ver: usize = 3;
 
         let config_path = get_config_json_uri().to_string();
         let config =
@@ -122,13 +122,11 @@ impl Harness {
         let infer_str = if inference { "infer_" } else { "" };
 
         let parquet_output_path = format!(
-            "{}/{}reranker_{}_{}parquet_q{:02}_r{:02}.parquet",
+            "{}/{}reranker_{}_{}.parquet",
             output_base_dir.trim_end_matches('/'),
             type_dir,
             type_str,
-            infer_str,
-            q_ver,
-            r_ver
+            infer_str
         );
 
         let ratings_positive_uri = if split == Split::Train {

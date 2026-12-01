@@ -53,6 +53,73 @@ impl PyRerankerPromptFormatter {
         RerankerPromptFormatter::candidate_labels(top_k)
     }
 
+    ///
+    /// takes input ratings data and the enrichment data of the max_history most recent watch history
+    /// and the num_candidates or hard_negative candidates if training and returns formatted
+    ///  components for the prompt, to be fed to tokenizer and model.
+    ///
+    /// # Arguments
+    ///
+    /// * `user_ids`: flat array of user_ids of shape (batch_size)
+    /// * `movie_ids`: flat array of user_ids of shape (batch_size)
+    /// * `timestamps`: flat array of user_ids of shape (batch_size)
+    /// * `hist_movie_ids`:  flat array of movie_ids of shape (batch_size * max_history)
+    ///    for the `max_hist` MOST RECENT interactions strictly `< timestamp`,
+    ///    padded at the right with `pad_value` (-1).
+    /// * `hist_ratings`: flat array of ratings of shape (batch_size * max_history)
+    ///     for the `max_hist` MOST RECENT interactions strictly `< timestamp`,
+    ///    padded at the right with `pad_value` (-1).
+    /// * `hist_timestamps`:  flat array of timestamps of shape (batch_size * max_history)
+    ///     for the `max_hist` MOST RECENT interactions strictly `< timestamp`,
+    ///     padded at the right with `rs_pad_value` (2524608000) which is year 2050.
+    /// * `pad_value`: best to keep this as -1
+    /// * `candidate_ids`:  flat array of movie_ids of shape (batch_size * mum_candidates).
+    ///        For training, this should be for each user a list of num_candidates candidate_ids
+    ///        where the first is the positive movie_id that is present
+    ///        above at movie_ids[i in batch] and the remaining are hard negative movie ids
+    ///        for inference, for each use all num_candidates are the true candidates to rerank.
+    /// * `candidate_scores`: flat array of shape (batch_size * mum_candidates) for the scores
+    ///       for the candidate_ids.  The scores are from the ranker model.
+    /// * `user_embeddings`:  flat array of shape (batch_size * ranker_emb_len) holding the
+    ///       ranker diagnostic output user embeddings for each user in user_ids.
+    /// * `candidate_embeddings`: flat array of shape
+    ///       (batch_size *  num_candidates * ranker_emb_len) holding the
+    ///       ranker diagnostic output candidate embeddings for each user in user_ids and their
+    ///       respective candidates
+    /// * `indices`: default is &[]
+    ///       example row indices in training:
+    ///       pf = pq.ParquetFile(parquet_path)
+    ///       row_offset = 0
+    ///       for record_batch in pf.iter_batches(batch_size=2048):
+    ///           n = record_batch.num_rows
+    ///           indices = list(range(row_offset, row_offset + n))
+    ///           row_offset += n
+    ///           ...
+    ///           out = rust_fmt.format_batch(
+    ///               ...,
+    ///               indices=indices,
+    ///               seed=42,
+    ///               training=True,
+    ///               preserve_positive=True,
+    ///           )
+    /// * `seed`: seed for shuffles.  default is 42
+    /// * `training`:  if True, applies logic for building training prompts
+    /// * `preserve_positive`: if True, keeps the positive in candidate_ids in that same position.
+    ///      useful for example, when position is first in list of candidates.
+    ///
+    /// returns: Result<Bound<PyDict>, PyErr>
+    ///   with keys and value shapes:
+    ///      "prompt" : shape (kept_len * some number of characters < MAX_SEQ_TOKEN_LENGTH) not padded
+    ///      "completion" : shape (kept_len * num_candidates * characters in the completions)
+    ///      "labels_list" : shape (kept_len * num_candidates * characters in the labels)
+    ///      "ranker_embs" : shape (kept_len * num_candidates * ranker_emb_len)
+    ///      "candidate_scores" : shape (kept_len * num_candidates)
+    ///      "movie_id" :  shape (kept_len) the input positive movie ids
+    ///      "pos_tier" :  shape (kept_len) the movie_tier of the input positive movie ids
+    ///                   where movie_tier = 0 for head, 1 for torso and 2 for tail of the
+    ///                   train positives frequency distribution partitioned into top 10%, middle 80% and bottom 10%.
+    ///      "kept_indices" :   shape (kept_len) Original batch row indices retained (empty-history rows are skipped)
+    ///      "label_rels_list" : if training, this is shape (kept_len * num_candidates)
     #[pyo3(signature = (
         user_ids,
         movie_ids,

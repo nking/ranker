@@ -48,7 +48,7 @@ impl TestHarness {
         let ranker_uri = config.ranker_uri.clone();
         let candidate_uri = config.candidate_uri.clone();
         let ranker_n_local_devices = config.ranker_n_local_devices;
-        let top_k = config.ranker_top_k;
+        let _top_k = config.ranker_top_k;
         let user_db_path: PathBuf = config.user_db_path.clone();
         let persisted_index_path : PathBuf = config.persisted_index_path.clone();
         let _params_json_uri : String = config.params_json_path;
@@ -119,7 +119,7 @@ impl TestHarness {
         let ranker_metadata =
             orchestrator.get_or_fetch_ranker_metadata(Some(VersionChoice::Version(1)))
                 .await.expect("error fetching ranker metadata");
-        let movies_offset = ranker_metadata.num_catalog_users; // when subtracted from min(movie_ids), will be 1
+        let _movies_offset = ranker_metadata.num_catalog_users; // when subtracted from min(movie_ids), will be 1
         let num_catalog_movies = ranker_metadata.num_catalog_movies;
         let embed_len = ranker_metadata.embed_len;
 
@@ -243,7 +243,7 @@ mod post_training_analysis {
 
         //NOTE:  edit these for the models to analyze
         let q_ver: usize = 1;
-        let r_ver: usize = 2;
+        let r_ver: usize = 3;
 
         let query_model_version = Some(VersionChoice::Version(q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(r_ver as i64));
@@ -1028,8 +1028,8 @@ mod post_training_analysis {
 
         let embed_len = ranker_model_metadata.embed_len;
         let num_candidates = ranker_model_metadata.num_candidates;
-        let candidate_model_version = query_model_version.clone();
-        let movies_offset = ranker_model_metadata.num_catalog_users; // 6041 - 6040 = 1, leaves 0 for OOV
+        let _candidate_model_version = query_model_version.clone();
+        let _movies_offset = ranker_model_metadata.num_catalog_users; // 6041 - 6040 = 1, leaves 0 for OOV
 
         //select 167 randomly from each (user_tier=0, 1, and 2) of test dataset.
         // create user embeddings using the selected user data but give them ids of 0.
@@ -1069,7 +1069,7 @@ mod post_training_analysis {
 
         let searcher = harness.orchestrator._get_searcher();
 
-        let new_num_catalog_users = ranker_model_metadata.num_catalog_users + new_user_ids.len();
+        let _new_num_catalog_users = ranker_model_metadata.num_catalog_users + new_user_ids.len();
         let ranker_batch_size = ranker_model_metadata.batch_size;
 
         let mut top_new_ranked_movie_ids: Vec<i32> = Vec::with_capacity(n_cold_users * top_k);
@@ -3514,7 +3514,7 @@ mod post_training_analysis {
         //  `k` (top_k) items per user
         let returned_k = response_inner.k as usize;
         let out_features = ranker_model_metadata.out_features;
-        let tag = format!("ranker_contextual_k_{}", returned_k);
+        let _tag = format!("ranker_contextual_k_{}", returned_k);
 
         assert_eq!(response_inner.user_reprs.len(), out_features * user_ids.len());
         assert_eq!(response_inner.cand_reprs.len(), out_features * user_ids.len() * returned_k,

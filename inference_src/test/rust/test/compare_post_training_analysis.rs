@@ -5,7 +5,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use clap::Parser;
-use plotters::prelude::{SVGBackend, ChartBuilder, LineSeries, PathElement, RGBColor, BLACK, WHITE, Color, Rectangle, IntoDrawingArea, IntoFont};
+use plotters::prelude::{BitMapBackend, ChartBuilder, LineSeries, PathElement, RGBColor, BLACK, WHITE, Color, Rectangle, IntoDrawingArea, IntoFont};
 use polars::prelude::*;
 //use plotters::prelude::*;
 use serde::Serialize;
@@ -1725,7 +1725,7 @@ pub fn generate_comparison_graphics(
         let curve_b: Vec<f64> = serde_json::from_reader(BufReader::new(File::open(l_b_path)?))?;
 
         let file_path = output_dir.join("lorenz_curve_comparison.svg");
-        let root = SVGBackend::new(&file_path, (800, 800)).into_drawing_area();
+        let root = BitMapBackend::new(&file_path, (800, 800)).into_drawing_area();
         root.fill(&WHITE)?;
 
         let mut chart = ChartBuilder::on(&root)
@@ -1810,7 +1810,7 @@ pub fn generate_comparison_graphics(
                 // Render User Tier Grouped Bar Chart
                 if joined.schema().contains("user_tier") {
                     let file_path = output_dir.join("user_tier_stratification.svg");
-                    let root = SVGBackend::new(&file_path, (900, 500)).into_drawing_area();
+                    let root = BitMapBackend::new(&file_path, (900, 500)).into_drawing_area();
                     root.fill(&WHITE)?;
 
                     let mut mean_ndcg_a = [0.0; 3];
@@ -2132,15 +2132,15 @@ mod compare_post_training_analysis {
     #[test]
     fn test_compare_two_runs() -> Result<(), Box<dyn Error + Send + Sync>> {
         let q_ver_a: usize = 1;
-        let r_ver_a: usize = 1;
+        let r_ver_a: usize = 2;
         let q_ver_b: usize = 1;
-        let r_ver_b: usize = 2;
+        let r_ver_b: usize = 3;
 
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../../");
 
-        let base_dir_a = project_root.join("TMP04");
-        let base_dir_b = project_root.join("TMP10");
+        let base_dir_a = project_root.join("TMP10");
+        let base_dir_b = project_root.join("TMP11");
 
         let target_dir = project_root.join("bin");
         let output_dir = target_dir.join(

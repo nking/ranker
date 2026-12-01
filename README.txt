@@ -421,4 +421,4 @@ to build the wheel on your computer:
 
    subsequent re-builds of the wheel and copies to reranker/wheels/
    can use this for the reinstall in the conda environment in the reranker directory:
-       pip install --force-reinstall --no-deps
+       pip install --force-reinstall --no-deps -e .
