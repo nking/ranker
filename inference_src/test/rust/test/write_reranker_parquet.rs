@@ -105,9 +105,7 @@ impl Harness {
             ranker_n_local_devices,
             persisted_index_path,
             user_db_path,
-        )
-            .await
-            .unwrap();
+        ).await.unwrap();
 
         let output_base_dir = get_bin_dir().unwrap().to_string_lossy().into_owned();
 
@@ -119,10 +117,10 @@ impl Harness {
             "test"
         };
         let type_dir = if use_full { "" } else { "tiny3/" };
-        let infer_str = if inference { "infer_" } else { "" };
+        let infer_str = if inference { "_infer" } else { "" };
 
         let parquet_output_path = format!(
-            "{}/{}reranker_{}_{}.parquet",
+            "{}/{}reranker_{}{}.parquet",
             output_base_dir.trim_end_matches('/'),
             type_dir,
             type_str,
@@ -712,10 +710,7 @@ mod write_reranker_parquet {
         }
 
         parquet_writer.close()?;
-        println!(
-            "Wrote reranker training parquet to: {}",
-            harness.output_file_path
-        );
+        println!("Wrote reranker training parquet to: {}", harness.output_file_path);
 
         assert_training_parquet_valid(
             &harness.output_file_path,
