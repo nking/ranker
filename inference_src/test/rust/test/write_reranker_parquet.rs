@@ -599,7 +599,7 @@ mod write_reranker_parquet {
                 .recommendations
                 .take()
                 .expect("recommendations missing"),
-            ranker_top_k,
+            num_candidates,
             // MixedHard builds the Type 1-4 hard-negative pool before Stage-2 selects the
             // highest-scoring (hardest) negatives; WorstRecommended would pick easy negatives.
             SamplingStrategy::MixedHard,

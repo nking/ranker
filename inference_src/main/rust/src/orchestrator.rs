@@ -620,8 +620,13 @@ impl Orchestrator {
         }))
     }
 
-    /// given the UsereRequest, this method makes hard negative canidate lists for each user
-    /// and scores the results using the ranker model.
+    /// given the UsereRequest, this method makes hard negative candidate lists for each user
+    /// and scores the results using the ranker model.  The HardNegativeSamplingTransform
+    /// should have num_candidates=ranker_num_candidates.  After scoring, the psotive
+    /// and the top_k best scoring negatives become the candidate list.  The best scoring hard negatives
+    /// are selected because they're harder to distinguish from the positive hence the reranker model
+    /// will learn more from then.
+    ///
     /// The results are for use in making the reranker training parquet file..
     ///
     ///
@@ -662,6 +667,8 @@ impl Orchestrator {
         let out_features = ranker_metadata.out_features;
         let ranker_top_k = ranker_metadata.top_k;
 
+        debug_assert_eq!(num_candidates,  hard_negative_sampling.num_candidates());
+
         let query_model_version_choice: Option<VersionChoice> = match user_reqs.query_model_version {
             Some(v) => Some(VersionChoice::Version(v)),
             _ => None
@@ -676,7 +683,7 @@ impl Orchestrator {
         let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
         let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * ranker_top_k);
         let mut final_user_reprs: Vec<f32> = Vec::with_capacity(n_users * out_features);
-        let mut final_cand_reprs: Vec<f32> = Vec::with_capacity(n_users * num_candidates * out_features);
+        let mut final_cand_reprs: Vec<f32> = Vec::with_capacity(n_users * ranker_top_k * out_features);
 
         let user_embed_len = ranker_metadata.embed_len;
 
@@ -700,6 +707,7 @@ impl Orchestrator {
                     seed,
                     false
                 ).expect("Error creating hard negative samples");
+
             debug_assert_eq!(sampled_candidates.candidate_ids.len(),  n_users);
             debug_assert_eq!(sampled_candidates.candidate_ids[0].len(),  hard_negative_sampling.num_candidates());
 
