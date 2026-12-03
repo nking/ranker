@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
-use std::fs;
+use std::{fmt, fs};
+use std::any::Any;
 use std::io;
 use std::sync::Arc;
 
@@ -75,6 +76,22 @@ pub struct RerankerPromptFormatter {
     rendered_system_prompt: String,
     completion_uses_join: bool,
     env: Environment<'static>,
+}
+
+impl fmt::Debug for RerankerPromptFormatter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RerankerPromptFormatter")
+            .field("movie_tiers", &self.movie_tiers.len())
+            .field("movie_catalog", &self.movie_catalog.type_id())
+            .field("top_k", &self.top_k)
+            .field("max_history", &self.max_history)
+            .field("emb_placeholder_token", &self.emb_placeholder_token)
+            .field("candidate_labels", &self.candidate_labels.len())
+            .field("rendered_system_prompt", &self.rendered_system_prompt)
+            .field("completion_uses_join", &self.completion_uses_join)
+            .field("nev", &self.env.type_id())
+            .finish()
+    }
 }
 
 impl RerankerPromptFormatter {

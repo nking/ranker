@@ -312,6 +312,8 @@ mod client_tests {
         let client = RerankerModelClient::new(
             config.reranker_uri.clone(),
             config.reranker_models_path.clone(),
+            config.movies_path.clone(),
+            config.movie_tiers_path.clone()
         ).await;
 
         let latest_version = client

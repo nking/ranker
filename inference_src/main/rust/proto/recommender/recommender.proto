@@ -102,11 +102,13 @@ message RerankResponse {
   repeated int32 movie_ids = 1;
   // Flattened log-prob / logit scores corresponding to movie_ids (length = n_users * top_k)
   repeated float scores = 2;
+  // Flattened indices to associate with the original request because any without history are skipped.
+  repeated int32 original_indices = 3;
 }
 
 // methods available for the service
 service RecommenderService {
-  // request to retun top_k unwatched recommended movies for the user, descending order by score
+  // request to return top_k unwatched recommended movies for the user, descending order by score
   rpc Predict (UsersRequest) returns (RankedMovies);
   rpc RanksOnly(UsersRankOnlyRequest) returns (RankedMovies);
 
@@ -119,4 +121,7 @@ service RecommenderService {
 
   // Scores and re-orders TOP_K candidates per user in a single batched forward pass.
   rpc Rerank (RerankRequest) returns (RerankResponse);
+
+  // Scores and re-orders reranker TOP_K candidates per user.
+  rpc PredictAndRerank (UsersRequest) returns (RerankResponse);
 }

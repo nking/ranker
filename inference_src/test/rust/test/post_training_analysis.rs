@@ -81,6 +81,8 @@ impl TestHarness {
             ranker_n_local_devices,
             persisted_index_path,
             user_db_path,
+            config.movies_path,
+            config.movie_tiers_path
         ).await.unwrap();
 
         let ratings_uris: Vec<String> = vec![

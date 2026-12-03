@@ -56,7 +56,9 @@ impl AppRunner {
             ratings_uris_refs,
             self.config.ranker_n_local_devices,
             self.config.persisted_index_path,
-            self.config.user_db_path
+            self.config.user_db_path,
+            self.config.movies_path,
+            self.config.movie_tiers_path
         ).await?;
 
         let listener = tokio::net::TcpListener::bind(self.config.server_addr).await?;

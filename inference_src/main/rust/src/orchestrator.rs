@@ -3,7 +3,8 @@ use std::collections::{HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc};
 use arc_swap::{ArcSwap, Guard};
-use crate::model_client::{QueryModelClient, RankerModelClient, RerankerModelClient};
+use serde::de::Unexpected::Option;
+use crate::model_client::{QueryModelClient, RankerModelClient, RerankerBundle, RerankerModelClient};
 use crate::embeddings_ann::Searcher;
 use crate::ranker_graph_builder::{build_enriched_padded_supergraph, JraphGraph};
 use crate::user_history::{build_user_history, UserHistory};
@@ -11,7 +12,9 @@ use crate::user_history::{build_user_history, UserHistory};
 use crate::pb::{UsersRequest, UsersRankOnlyRequest, RankedMovies, RankOnlyRequest, ApproxNearestNeighborsResponse, RankedMoviesAndRepr, RerankRequest, RerankResponse};
 use tonic::{Request, Response, Status};
 use usearch::ffi::Matches;
+use reranker_prompt::reranker_prompt_formatter::{FormattedBatch, RerankerPromptFormatter};
 use crate::hard_negative_sampling::HardNegativeSamplingTransform;
+use crate::movie_db::MovieDb;
 use crate::tensorflow::serving::model_spec::VersionChoice;
 use crate::pb::recommender_service_server::RecommenderService;
 use crate::query_model_metadata::QueryModelMetadata;
@@ -75,6 +78,8 @@ impl Orchestrator {
         ranker_n_local_devices : usize,
         persisted_index_path: impl AsRef<Path>,
         user_db_path : impl AsRef<Path>,
+        movie_db_path: impl AsRef<Path>,
+        movie_tiers_path: impl AsRef<Path>
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
 
         let query_client = QueryModelClient::new(
@@ -84,7 +89,7 @@ impl Orchestrator {
             ranker_models_path, ranker_serving_is_batched).await;
 
         let reranker_client = RerankerModelClient::new(reranker_uri,
-            reranker_models_path.clone()).await;
+            reranker_models_path.clone(), movie_db_path, movie_tiers_path).await;
 
         // we want ANN to return 10x to 100x num_candidates so that scoring will reorder and produce num_candidates top results
         let ranker_ver = ranker_client.get_latest_model_version().await?;
@@ -166,6 +171,17 @@ impl Orchestrator {
         -> Result<Arc<RerankerModelMetadata>, Box<dyn std::error::Error + Send + Sync>> {
 
         self.reranker_model.get_or_fetch_metadata(reranker_model_version_choice).await
+    }
+
+    pub async fn get_or_fetch_reranker_prompt_formatter(&self, reranker_model_version_choice: Option<i64>)
+        -> Result<Arc<RerankerPromptFormatter>, Box<dyn std::error::Error + Send + Sync>> {
+
+        self.reranker_model.get_or_fetch_prompt_formatter(reranker_model_version_choice).await
+    }
+    pub async fn get_or_fetch_reranker_bundle(&self, reranker_model_version_choice: Option<i64>)
+        -> Result<Arc<RerankerBundle>, Box<dyn std::error::Error + Send + Sync>> {
+
+        self.reranker_model.get_or_fetch_bundle(reranker_model_version_choice).await
     }
 
     pub async fn reload_embeddings(&self, movie_embeddings_uri: &str, num_candidates: usize) -> Result<(), Box<dyn std::error::Error>> {
@@ -620,10 +636,11 @@ impl Orchestrator {
         }))
     }
 
-    /// given the UsereRequest, this method makes hard negative candidate lists for each user
+    /// given the UsersRequest, this method makes hard negative candidate lists for each user
     /// and scores the results using the ranker model.  The HardNegativeSamplingTransform
-    /// should have num_candidates=ranker_num_candidates.  After scoring, the psotive
-    /// and the top_k best scoring negatives become the candidate list.  The best scoring hard negatives
+    /// should have num_candidates=ranker_num_candidates.  After scoring, the positive
+    /// plus the top_k best scoring negatives become the candidate list returned by this method.
+    /// The best scoring hard negatives
     /// are selected because they're harder to distinguish from the positive hence the reranker model
     /// will learn more from then.
     ///
@@ -1293,6 +1310,105 @@ impl RecommenderService for Orchestrator {
                 &user_embeddings, &rank_req.candidate_ids, ranker_model_version_choice).await?;
 
         Ok(Response::new( ranked_movies))
+    }
+
+    async fn predict_and_rerank(&self, req: Request<UsersRequest>) -> Result<Response<RerankResponse>, Status> {
+
+        let user_reqs : UsersRequest = req.into_inner();
+
+        let ranker_version_num: i64 = match user_reqs.ranker_model_version {
+            Some(v) => v,
+            _ => self.get_ranker_model_latest_version(),
+        };
+
+        let ranker_metadata = self.get_or_fetch_ranker_metadata(
+            Some(VersionChoice::Version(ranker_version_num))
+        ).await.expect("Error while fetching ranker metadata");
+
+        let reranker_bundle = self.get_or_fetch_reranker_bundle(Some(ranker_version_num))
+            .await.expect("Error while getting reranker bundle");
+
+        let reranker_metadata = reranker_bundle.metadata;
+
+        let prompt_formatter = reranker_bundle.prompt_formatter;
+
+        let tokenizer = reranker_bundle.tokenizer;
+
+        let n_users = user_reqs.user_ids.len();
+        let ranker_batch_size = ranker_metadata.batch_size;
+
+        for (_i, start) in (0..n_users).step_by(ranker_batch_size).enumerate() {
+            let end = (start + ranker_batch_size).min(n_users);
+
+            let n_users_i = end - start;
+
+            // make a new UsersRequest from the user data from i0 to i1
+            let req_i = UsersRequest {
+                user_ids : user_reqs.user_ids[start..end].to_vec(),
+                genders : user_reqs.genders[start..end].to_vec(),
+                occupations : user_reqs.occupations[start..end].to_vec(),
+                ages : user_reqs.ages[start..end].to_vec(),
+                timestamps : user_reqs.timestamps[start..end].to_vec(),
+                n_users : n_users_i as u32,
+                k : Some(ranker_metadata.top_k as u32), // defaults to num_candidates of ranker model.  could set it to query model k_retrieval
+                query_model_version: user_reqs.query_model_version,
+                ranker_model_version: user_reqs.ranker_model_version
+            };
+
+            let resp_i = self.predict_diagnostic(Request::new(req_i)).await?;
+            let ranked = resp_i.into_inner();
+
+            debug_assert_eq!(ranked.movie_ids.len(), n_users_i * ranker_metadata.top_k);
+            debug_assert_eq!(ranked.scores.len(), n_users_i * ranker_metadata.top_k);
+            debug_assert_eq!(ranked.user_reprs.len(), n_users_i * ranker_metadata.top_k);
+            debug_assert_eq!(ranked.cand_reprs.len(),
+                n_users * ranker_metadata.top_k * ranker_metadata.out_features);
+
+            let formatted_batch : FormattedBatch = prompt_formatter.format_batch_from_padded_f32(
+                /*
+                user_ids: &[i32],
+                movie_ids: &[i32],
+                timestamps: &[i64],
+                hist_movie_ids: &[i32],
+                hist_ratings: &[f32],
+                hist_timestamps: &[i64],
+                hist_width: usize,
+                pad_value: i32,
+                candidate_ids_batch: &[i32],
+                candidate_scores_batch: &[f32],
+                user_embeddings_batch: &[f32],
+                candidate_embeddings_batch: &[f32],
+                row_indices: &[u64],
+                seed: u64,
+                training: bool,
+                preserve_positive: bool,
+                 */
+            );
+
+            // TODO: kept_indices get passed along to the reranker.
+            //       The skipped are cold starts having no history
+            //       and so, decide if the final response should have
+            //       the ranker ids and results returned
+            //       and in that case, there should be a vector of indicators ls length n_users
+            //       which have a 0 when reranker was not used.
+            //       the indicators could be in a compressed representation instead.
+
+            let rerank_req = Request::new(
+                RerankRequest{
+                    n_users: 0,
+                    top_k: 0,
+                    prompts: vec![],
+                    candidate_ids: vec![],
+                    user_reprs: vec![],
+                    cand_reprs: vec![],
+                }
+            );
+
+            let reranker = self.rerank(rerank_req).await.expect("Error while reranking");
+
+        }
+
+        todo!()
     }
 
     async fn rerank(&self, _request: Request<RerankRequest>) -> Result<Response<RerankResponse>, Status> {

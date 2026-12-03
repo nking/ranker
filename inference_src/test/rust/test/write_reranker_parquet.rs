@@ -105,6 +105,8 @@ impl Harness {
             ranker_n_local_devices,
             persisted_index_path,
             user_db_path,
+            config.movies_path,
+            config.movie_tiers_path
         ).await.unwrap();
 
         let output_base_dir = get_bin_dir().unwrap().to_string_lossy().into_owned();
@@ -527,9 +529,9 @@ mod write_reranker_parquet {
         // --- DIAGNOSTIC: verify all movie_id sources share the same offset ID space ---
         {
             let searcher = harness.orchestrator._get_searcher();
-            let offset = searcher.get_offset_to_id() as i32;
+            let offset = searcher.get_offset_to_id() as i32;//same as max movie_id, ==6041
             let n_catalog = searcher.get_num_catalog_movies() as i32;
-            let expected_max = offset + n_catalog - 1;
+            let expected_max = offset + n_catalog - 1; // 6041 + 3883 -1 = 9923 which is max movie_id
             println!(
                 "[DEBUG ID SPACE] searcher offset_to_id={offset}, num_catalog_movies={n_catalog}, expected_range=[{offset}..={expected_max}]"
             );
