@@ -14,10 +14,7 @@ use crate::model_client::{
     QueryModelClient, RankerModelClient, RerankerBundle, RerankerModelClient,
 };
 use crate::pb::recommender_service_server::RecommenderService;
-use crate::pb::{
-    CandidatesResponse, RankOnlyRequest, RankedMovies, RankedMoviesAndRepr, RerankRequest,
-    RerankResponse, UsersRankOnlyRequest, UsersRequest,
-};
+use crate::pb::{CandidatesResponse, RankedMovies, RankedMoviesAndRepr, RankerRequest, RerankRequest, RerankResponse, UsersRankOnlyRequest, UsersRequest};
 use crate::query_model_metadata::QueryModelMetadata;
 use crate::ranker_graph_builder::{build_enriched_padded_supergraph, JraphGraph};
 use crate::ranker_model_metadata::RankerModelMetadata;
@@ -270,7 +267,7 @@ impl Orchestrator {
         Ok(ranker_metadata.batch_size)
     }
 
-    pub async fn _make_ranker_request(
+    pub async fn _make_ranker_request_single_batch(
         &self,
         user_ids: &[i32],
         timestamps: &[i64],
@@ -280,7 +277,7 @@ impl Orchestrator {
     ) -> Result<RankedMovies, Status> {
         let searcher = self.searcher.load();
 
-        self._make_ranker_request_impl(
+        self._make_ranker_request_single_batch_impl(
             user_ids,
             timestamps,
             user_embeddings,
@@ -293,7 +290,7 @@ impl Orchestrator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn _make_ranker_request_impl(
+    pub async fn _make_ranker_request_single_batch_impl(
         &self,
         user_ids: &[i32],
         timestamps: &[i64],
@@ -367,14 +364,17 @@ impl Orchestrator {
     /// - `scores`: `(n_users * num_candidates)`
     /// - `user_reprs`: `(n_users * out_features)`
     /// - `cand_reprs`: `(n_users * num_candidates * out_features)`
-    pub async fn _make_ranker_diagnostic_request(
+    pub async fn _make_ranker_diagnostic_request_single_batch(
         &self,
+        //ranker_request: RankerRequest
         user_ids: &[i32],
         timestamps: &[i64],
         user_embeddings: &[f32],
         candidate_ids: &[i32],
         ranker_model_version_choice: Option<VersionChoice>,
     ) -> Result<RankedMoviesAndRepr, Status> {
+        //let candidates_resp = ranker_request.candidates_resp;
+        //let n_users = candidates_resp.user_ids.len();
         let n_users = user_ids.len();
 
         let ranker_metadata = self
@@ -461,58 +461,7 @@ impl Orchestrator {
         self.searcher.load()
     }
 
-    pub async fn _predict_for_analysis(
-        &self,
-        user_reqs: UsersRequest,
-        ann_res: CandidatesResponse,
-        searcher: &Searcher,
-        user_history: &UserHistory,
-    ) -> Result<Response<RankedMovies>, Status> {
-        let user_ids = ann_res.user_ids;
-        let user_embeddings = ann_res.user_embeddings;
-        let ann_movie_ids = ann_res.candidate_ids;
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
-
-        let mut ranked_movies = self
-            ._make_ranker_request_impl(
-                &user_ids,
-                &user_reqs.timestamps,
-                &user_embeddings,
-                &ann_movie_ids,
-                searcher,
-                user_history,
-                ranker_model_version_choice.clone(),
-            )
-            .await?;
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        let num_candidates = ranker_metadata.num_candidates;
-
-        let (top_movie_ids, top_scores) = get_top_k_desc_scores(
-            &mut ranked_movies.movie_ids,
-            &mut ranked_movies.scores,
-            num_candidates,
-            ranker_metadata.top_k,
-        );
-
-        Ok(Response::new(RankedMovies {
-            user_ids,
-            movie_ids: top_movie_ids,
-            scores: top_scores,
-            k: ranker_metadata.top_k as u32,
-        }))
-    }
-
-    async fn _predict(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
+    async fn _predict_rank_single_batch(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
         let user_reqs = req.into_inner();
 
         let ann_res: CandidatesResponse = self
@@ -528,7 +477,7 @@ impl Orchestrator {
             user_reqs.ranker_model_version.map(VersionChoice::Version);
 
         let mut ranked_movies = self
-            ._make_ranker_request(
+            ._make_ranker_request_single_batch(
                 &user_ids,
                 &user_reqs.timestamps,
                 &user_embeddings,
@@ -563,7 +512,7 @@ impl Orchestrator {
     }
 
     /// Returns user/candidate representations and top-`k` movies sorted descending by Stage-2 score.
-    async fn _predict_diagnostic(
+    async fn _predict_rank_diagnostic(
         &self,
         req: Request<UsersRequest>,
     ) -> Result<Response<RankedMoviesAndRepr>, Status> {
@@ -582,7 +531,7 @@ impl Orchestrator {
             user_reqs.ranker_model_version.map(VersionChoice::Version);
 
         let mut ranked_movies_and_reprs = self
-            ._make_ranker_diagnostic_request(
+            ._make_ranker_diagnostic_request_single_batch(
                 &user_ids,
                 &user_reqs.timestamps,
                 &user_embeddings,
@@ -709,7 +658,7 @@ impl Orchestrator {
                 .into_inner();
 
             let ranked_movies_and_reprs = self
-                ._make_ranker_diagnostic_request(
+                ._make_ranker_diagnostic_request_single_batch(
                     &user_reqs.user_ids[start..end],
                     &user_reqs.timestamps[start..end],
                     &candidates_resp.user_embeddings,
@@ -1212,7 +1161,7 @@ impl Orchestrator {
 
             let rerank_req = Request::new(RerankRequest {
                 n_users: kept_len as u32,
-                top_k: out_k as u32,
+                k: Some(out_k as u32),
                 prompts: formatted_batch.prompts,
                 candidate_ids: formatted_batch.candidate_ids,
                 user_reprs: kept_user_reprs,
@@ -1263,7 +1212,7 @@ impl RecommenderService for Orchestrator {
     }
 
     /// Predicts top-`k` unwatched movies per user, sorted descending by Stage-2 ranker score.
-    async fn predict(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
+    async fn predict_rank(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
         let user_reqs = req.into_inner();
         let n_users = user_reqs.user_ids.len();
         if n_users == 0 {
@@ -1292,7 +1241,7 @@ impl RecommenderService for Orchestrator {
             let mut single_req = user_reqs;
             single_req.n_users = n_users as u32;
             single_req.k = None;
-            return self._predict(Request::new(single_req)).await;
+            return self._predict_rank_single_batch(Request::new(single_req)).await;
         }
 
         let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
@@ -1314,7 +1263,7 @@ impl RecommenderService for Orchestrator {
                 reranker_model_version: user_reqs.reranker_model_version,
             };
 
-            let ranked_movies_i = self._predict(Request::new(req_i)).await?.into_inner();
+            let ranked_movies_i = self._predict_rank_single_batch(Request::new(req_i)).await?.into_inner();
             final_candidate_ids.extend(ranked_movies_i.movie_ids);
             final_scores.extend(ranked_movies_i.scores);
         }
@@ -1331,7 +1280,7 @@ impl RecommenderService for Orchestrator {
     /// - `movie_ids`, `scores`: `(n_users * top_k)`
     /// - `user_reprs`: `(n_users * out_features)`
     /// - `cand_reprs`: `(n_users * top_k * out_features)`
-    async fn predict_diagnostic(
+    async fn predict_rank_diagnostic(
         &self,
         req: Request<UsersRequest>,
     ) -> Result<Response<RankedMoviesAndRepr>, Status> {
@@ -1366,7 +1315,7 @@ impl RecommenderService for Orchestrator {
             let mut single_req = user_reqs;
             single_req.n_users = n_users as u32;
             single_req.k = None;
-            return self._predict_diagnostic(Request::new(single_req)).await;
+            return self._predict_rank_diagnostic(Request::new(single_req)).await;
         }
 
         let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
@@ -1395,7 +1344,7 @@ impl RecommenderService for Orchestrator {
             };
 
             let ranked_movies_i = self
-                ._predict_diagnostic(Request::new(req_i))
+                ._predict_rank_diagnostic(Request::new(req_i))
                 .await?
                 .into_inner();
 
@@ -1428,55 +1377,6 @@ impl RecommenderService for Orchestrator {
             cand_reprs: final_cand_repr,
             k: top_k as u32,
         }))
-    }
-
-    async fn rank_only_return_all(
-        &self,
-        request: Request<RankOnlyRequest>,
-    ) -> Result<Response<RankedMovies>, Status> {
-        let rank_req = request.into_inner();
-
-        let user_ids = vec![rank_req.user_id];
-        let timestamps = vec![rank_req.timestamp];
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            rank_req.ranker_model_version.map(VersionChoice::Version);
-        let query_model_version_choice: Option<VersionChoice> =
-            rank_req.query_model_version.map(VersionChoice::Version);
-
-        let user_req_opt: Option<Request<UsersRequest>> = self.user_db.get_request(
-            &user_ids,
-            &timestamps,
-            query_model_version_choice.clone(),
-            ranker_model_version_choice.clone(),
-            None,
-        );
-
-        let request = user_req_opt.ok_or_else(|| {
-            Status::invalid_argument(format!(
-                "User ID {} was not found in database",
-                rank_req.user_id
-            ))
-        })?;
-
-        let users_request = request.into_inner();
-        let user_embeddings = self
-            .query_model
-            .get_users_embeddings(users_request, query_model_version_choice)
-            .await
-            .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
-
-        let ranked_movies = self
-            ._make_ranker_request(
-                &user_ids,
-                &timestamps,
-                &user_embeddings,
-                &rank_req.candidate_ids,
-                ranker_model_version_choice,
-            )
-            .await?;
-
-        Ok(Response::new(ranked_movies))
     }
 
     async fn ranks_only(
@@ -1512,7 +1412,7 @@ impl RecommenderService for Orchestrator {
             .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
 
         let ranked_movies = self
-            ._make_ranker_request(
+            ._make_ranker_request_single_batch(
                 &user_ids,
                 &timestamps,
                 &user_embeddings,
@@ -1588,7 +1488,7 @@ impl RecommenderService for Orchestrator {
             let cand_end = end * num_candidates;
 
             let mut raw_ranked: RankedMoviesAndRepr = self
-                ._make_ranker_diagnostic_request(
+                ._make_ranker_diagnostic_request_single_batch(
                     &user_reqs.user_ids[start..end],
                     &user_reqs.timestamps[start..end],
                     &candidates_resp.user_embeddings[emb_start..emb_end],
@@ -1661,6 +1561,9 @@ impl RecommenderService for Orchestrator {
             )));
         }
 
+        // use this rather than metadata because upstream the UsersRequest may have had different number
+        let num_candidates = req.candidate_ids.len() / (req.n_users as usize);
+
         let reranker_version_num: i64 = match req.reranker_model_version {
             Some(v) => v,
             None => self.get_reranker_model_latest_version().await,
@@ -1672,22 +1575,13 @@ impl RecommenderService for Orchestrator {
             .map_err(|e| Status::internal(format!("Error loading reranker bundle: {e}")))?;
 
         let metadata = &bundle.metadata;
-        let num_cands = metadata.num_candidates;
-        let emb_dim = metadata.ranker_emb_dim;
-        let out_k = if req.top_k == 0 {
-            metadata.eval_top_k.min(num_cands)
-        } else {
-            (req.top_k as usize).min(num_cands)
+
+        let out_k : usize = match req.k {
+            Some(k) => k.try_into().unwrap(),
+            None => metadata.eval_top_k
         };
 
-        if req.candidate_ids.len() != n_users * num_cands {
-            return Err(Status::invalid_argument(format!(
-                "RerankRequest candidate_ids.len() ({}) != n_users * num_candidates ({} * {})",
-                req.candidate_ids.len(),
-                n_users,
-                num_cands
-            )));
-        }
+        let emb_dim = metadata.ranker_emb_dim;
 
         let ranker_embs_opt: Option<Vec<f32>> = if metadata.include_ranker_embeddings {
             if req.user_reprs.len() != n_users * emb_dim {
@@ -1698,18 +1592,18 @@ impl RecommenderService for Orchestrator {
                     emb_dim
                 )));
             }
-            if req.cand_reprs.len() != n_users * num_cands * emb_dim {
+            if req.cand_reprs.len() != n_users * num_candidates * emb_dim {
                 return Err(Status::invalid_argument(format!(
                     "RerankRequest cand_reprs.len() ({}) != n_users * num_candidates * emb_dim ({} * {} * {})",
                     req.cand_reprs.len(),
                     n_users,
-                    num_cands,
+                    num_candidates,
                     emb_dim
                 )));
             }
 
-            let mut packed = Vec::with_capacity(n_users * (1 + num_cands) * emb_dim);
-            let cand_stride = num_cands * emb_dim;
+            let mut packed = Vec::with_capacity(n_users * (1 + num_candidates) * emb_dim);
+            let cand_stride = num_candidates * emb_dim;
             for u in 0..n_users {
                 packed.extend_from_slice(&req.user_reprs[u * emb_dim..(u + 1) * emb_dim]);
                 packed.extend_from_slice(&req.cand_reprs[u * cand_stride..(u + 1) * cand_stride]);
@@ -1757,7 +1651,7 @@ impl RecommenderService for Orchestrator {
 
         let mut candidate_ids = req.candidate_ids;
         let (top_movie_ids, top_scores) =
-            get_top_k_desc_scores(&mut candidate_ids, &mut scores, num_cands, out_k);
+            get_top_k_desc_scores(&mut candidate_ids, &mut scores, num_candidates, out_k);
 
         Ok(Response::new(RerankResponse {
             movie_ids: top_movie_ids,

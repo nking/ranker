@@ -394,7 +394,7 @@ mod post_training_analysis {
 
             //println!("about to rank movie_ids for users: {}-{}", i0, i1);
 
-            let mut ranked_movies = match harness.orchestrator._make_ranker_request(
+            let mut ranked_movies = match harness.orchestrator._make_ranker_request_single_batch(
                 &user_ids[i0..i1],
                 &timestamps[i0..i1],
                 &ann_res.user_embeddings[i0*embed_len..i1*embed_len],
@@ -696,7 +696,7 @@ mod post_training_analysis {
             let i1 = std::cmp::min(i0 + ranker_batch_size, n_users);
 
             let mut ranked_movies: RankedMovies = harness.orchestrator
-                ._make_ranker_request_impl(
+                ._make_ranker_request_single_batch_impl(
                     &user_ids[i0..i1],
                     &timestamps[i0..i1],
                     &user_embeddings[i0 * embed_len..i1 * embed_len],
@@ -1106,7 +1106,7 @@ mod post_training_analysis {
 
             let mut ranked_movies: RankedMovies = harness
                 .orchestrator
-                ._make_ranker_request_impl(
+                ._make_ranker_request_single_batch_impl(
                     &new_user_ids[i0..i1],
                     &new_timestamps[i0..i1],
                     &new_user_embeddings[i0 * embed_len..i1 * embed_len],
@@ -1294,7 +1294,7 @@ mod post_training_analysis {
 
         let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> = harness
             .orchestrator
-            .predict_diagnostic(Request::new(users_request))
+            .predict_rank_diagnostic(Request::new(users_request))
             .await;
 
         let response_inner = results?.into_inner();
@@ -3501,7 +3501,7 @@ mod post_training_analysis {
         summary_output_dir: &str)
         -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
 
-        // Deduplicate (user_id, timestamp) pairs before calling predict_diagnostic so multi-item
+        // Deduplicate (user_id, timestamp) pairs before calling predict_rank_iagnostic so multi-item
         // rating sessions at the exact same timestamp are not queried redundantly (which would
         // artificially inflate user spherical fidelity R_bar toward 1.0).
         let pos_test_tiered = harness.pos_test_df.clone()
@@ -3538,7 +3538,7 @@ mod post_training_analysis {
 
         // returns harness.orchestrator.top_k results.  handles batching.
         let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> =
-            harness.orchestrator.predict_diagnostic(tonic_req).await;
+            harness.orchestrator.predict_rank_diagnostic(tonic_req).await;
 
         let response_inner = results
             .expect("Error while getting diagnostic predictions fromranker").into_inner();

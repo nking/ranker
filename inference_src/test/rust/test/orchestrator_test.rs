@@ -147,7 +147,7 @@ mod orchestrator_tests {
         // ===========  predict ====================
         let predict_req = tonic::Request::new(users_request.clone());
         let results: Result<Response<RankedMovies>, tonic::Status> =
-            harness.orchestrator.predict(predict_req).await;
+            harness.orchestrator.predict_rank(predict_req).await;
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();
 
@@ -249,7 +249,7 @@ mod orchestrator_tests {
 
         // Call .predict() directly on _harness.orchestrator (DO NOT move it out with `let orchestrator = ...`)
         let results: Result<Response<RankedMovies>, tonic::Status> =
-            harness.orchestrator.predict(tonic_req).await;
+            harness.orchestrator.predict_rank(tonic_req).await;
 
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();
@@ -278,7 +278,7 @@ mod orchestrator_tests {
 
         // Call .predict() directly on _harness.orchestrator (DO NOT move it out with `let orchestrator = ...`)
         let results: Result<Response<RankedMovies>, tonic::Status> =
-            harness.orchestrator.predict(tonic_req).await;
+            harness.orchestrator.predict_rank(tonic_req).await;
 
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
         let ranked_movies = results.unwrap().into_inner();

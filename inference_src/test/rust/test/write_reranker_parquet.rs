@@ -356,7 +356,7 @@ mod write_reranker_parquet {
 
             let predict_req = tonic::Request::new(users_request);
             let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> =
-                harness.orchestrator.predict_diagnostic(predict_req).await;
+                harness.orchestrator.predict_rank_diagnostic(predict_req).await;
             assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
             let rmar = results
                 .expect("Error receiving response from ranker diagnostic request")
