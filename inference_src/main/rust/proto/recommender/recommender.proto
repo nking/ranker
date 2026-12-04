@@ -19,6 +19,7 @@ message UsersRequest {
   optional uint32 k = 7;
   optional int64 query_model_version = 8;
   optional int64 ranker_model_version = 9;
+  optional int64 reranker_model_version = 10;
 }
 
 //input request for movie embeddings.
@@ -46,15 +47,13 @@ message RankedMovies {
 }
 
 message RankedMoviesAndRepr {
-  repeated int32 user_ids = 1;
-  repeated int32 movie_ids = 2; // "repeated" means it's a Vec in Rust
-  repeated float scores = 3;
-  repeated float user_reprs = 4;
-  repeated float cand_reprs = 5;
-  uint32 k = 6;
-  // scores is shape (n_users * k) with padding piled up at end
-  // user_reprs is shape (n_users * out_features) with padding piled up at end
-  // cand_reprs is shape (n_users * k * out_features) with padding piled up at end
+  repeated int32 user_ids = 1; //shape (n_users)
+  repeated int64 timestamps = 2; //shape (n_users)
+  repeated int32 movie_ids = 3; // shape (n_users * k)
+  repeated float scores = 4;   // shape (n_users * k)
+  repeated float user_reprs = 5; // shape (n_users * ranker_out_features)
+  repeated float cand_reprs = 6; // shape (n_users * k * ranker_out_features)
+  uint32 k = 7; // ranker top_k, but might be larger if qas requested
 }
 
 // input request to return scored candidate_ids.  candidate_ids is currently a flat vector
@@ -64,6 +63,7 @@ message UsersRankOnlyRequest {
   repeated int32 candidate_ids = 3;
   optional int64 query_model_version = 4;
   optional int64 ranker_model_version = 5;
+  optional int64 reranker_model_version = 6;
 }
 
 // input request to return scored candidate_ids
@@ -73,10 +73,11 @@ message RankOnlyRequest {
   repeated int32 candidate_ids = 3;
   optional int64 query_model_version = 4;
   optional int64 ranker_model_version = 5;
+  optional int64 reranker_model_version = 6;
 }
 
 // Response message containing the user embedding and retrieved candidate IDs.  candidate_ids is currently a flat vector
-message ApproxNearestNeighborsResponse {
+message CandidatesResponse {
   repeated int32 user_ids = 1;
   repeated float user_embeddings = 2;
   repeated int32 candidate_ids = 3;
@@ -95,6 +96,8 @@ message RerankRequest {
   repeated float user_reprs = 5;
   // Optional flattened 24-dim Stage-2 GATv2 candidate representations (length = n_users * top_k * 24)
   repeated float cand_reprs = 6;
+  // reranker model version:
+  optional int64 reranker_model_version = 7;
 }
 
 message RerankResponse {
@@ -102,8 +105,8 @@ message RerankResponse {
   repeated int32 movie_ids = 1;
   // Flattened log-prob / logit scores corresponding to movie_ids (length = n_users * top_k)
   repeated float scores = 2;
-  // Flattened indices to associate with the original request because any without history are skipped.
-  repeated int32 original_indices = 3;
+  // Flattened indicators of 1 for reranked, or 0 for only ranked because had no watch history for reranking
+  repeated int32 reranked_indicators = 3;
 }
 
 // methods available for the service
@@ -115,7 +118,7 @@ service RecommenderService {
   // request to return all of the candidate_ids, not reordered nor truncated
   rpc RankOnlyReturnAll(RankOnlyRequest) returns (RankedMovies);
   // request to return return nearest neighbors of user embedding
-  rpc ApproxNearestNeighbors(UsersRequest) returns (ApproxNearestNeighborsResponse);
+  rpc ApproxNearestNeighbors(UsersRequest) returns (CandidatesResponse);
 
   rpc PredictDiagnostic (UsersRequest) returns (RankedMoviesAndRepr);
 

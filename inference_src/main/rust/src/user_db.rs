@@ -31,7 +31,10 @@ impl UserDb {
     }
 
     pub fn get_request(&self, user_ids: &[i32], timestamps: &[i64],
-        query_model_version: Option<VersionChoice>, ranker_model_version: Option<VersionChoice>) -> Option<Request<UsersRequest>> {
+        query_model_version: Option<VersionChoice>,
+        ranker_model_version: Option<VersionChoice>,
+        reranker_model_version: Option<VersionChoice>
+    ) -> Option<Request<UsersRequest>> {
 
         if user_ids.is_empty() {
             return None;
@@ -98,6 +101,10 @@ impl UserDb {
             Some(VersionChoice::Version(v)) => Some(v),
             _ => None
         };
+        let reranker_version_num:  Option<i64> = match reranker_model_version {
+            Some(VersionChoice::Version(v)) => Some(v),
+            _ => None
+        };
 
         Some(Request::new(UsersRequest {
             user_ids: valid_user_ids,
@@ -108,7 +115,8 @@ impl UserDb {
             n_users : n_users as u32,
             k : None,
             query_model_version: query_version_num,
-            ranker_model_version: ranker_version_num
+            ranker_model_version: ranker_version_num,
+            reranker_model_version: reranker_version_num
         }))
 
 

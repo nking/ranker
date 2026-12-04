@@ -112,7 +112,7 @@ mod num_candidates_tests {
     use super::*;
 
     //bring the gRPC trait into scope so its methods (.predict) are visible
-    use inference_engine::pb::{ApproxNearestNeighborsResponse, UsersRequest};
+    use inference_engine::pb::{CandidatesResponse, UsersRequest};
     use tonic::{Request};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
     use inference_engine::movie_tiers::load_from_file;
@@ -162,6 +162,7 @@ mod num_candidates_tests {
 
             let query_model_version = Some(VersionChoice::Version(1));
             let ranker_model_version = Some(VersionChoice::Version(1));
+            let reranker_model_version = Some(VersionChoice::Version(1));
 
             let (_movie_tier_vec_map, user_ids, timestamps) : (Vec<HashMap<i32, HashSet<i32>>>,Vec<i32>, Vec<i64> )
                 = get_user_datastructures(&[&ratings_file_path], &movie_tiers)?;
@@ -183,7 +184,8 @@ mod num_candidates_tests {
 
                 let tonic_request: Request<UsersRequest>  =
                     harness.orchestrator.get_users_request(chunk_users, chunk_timestamps,
-                    query_model_version.clone(), ranker_model_version.clone()).await?;
+                    query_model_version.clone(), ranker_model_version.clone(),
+                    reranker_model_version.clone()).await?;
                 let mut users_request : UsersRequest = tonic_request.into_inner();
 
                 for  &k in &ks {
@@ -193,7 +195,7 @@ mod num_candidates_tests {
                     users_request.k = Some(k as u32);
 
                     let ann_reqs = Request::new(users_request.clone());
-                    let ann_res: ApproxNearestNeighborsResponse = harness.orchestrator._approx_nearest_neighbors(ann_reqs).await?.into_inner();
+                    let ann_res: CandidatesResponse = harness.orchestrator._approx_nearest_neighbors(ann_reqs).await?.into_inner();
 
                     // Extract the generated fields from the new protobuf response message
                     //let user_ids = ann_res.user_ids;

@@ -41,6 +41,7 @@ mod client_tests {
 
         let q_ver = 1;
         let r_ver = 1;
+        let rr_ver = 1;
 
         let query_metadata_uri = format!(
             "{}/{}/assets.extra/{}",
@@ -59,7 +60,8 @@ mod client_tests {
             n_users: 1,
             k : None,
             query_model_version:Some(q_ver),
-            ranker_model_version:Some(r_ver)
+            ranker_model_version:Some(r_ver),
+            reranker_model_version: Some(rr_ver)
         };
 
         let query_model_version_choice = Some(VersionChoice::Version(1));

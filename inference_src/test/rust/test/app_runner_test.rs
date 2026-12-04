@@ -26,6 +26,7 @@ mod app_runner_tests {
 
         let q_ver = 1;
         let r_ver = 1;
+        let rr_ver = 1;
 
         //  Configure a test instance binding to port (dynamic port allocation)
         let config_path = get_config_json_uri();
@@ -80,7 +81,8 @@ mod app_runner_tests {
             n_users: 1,
             k : Some(ranker_metadata.top_k as u32),
             query_model_version: Some(q_ver),
-            ranker_model_version: Some(r_ver)
+            ranker_model_version: Some(r_ver),
+            reranker_model_version: Some(rr_ver)
         });
 
         let response = client.approx_nearest_neighbors(

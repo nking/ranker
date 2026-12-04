@@ -203,9 +203,10 @@ mod post_training_analysis {
     use std::path::{Path, PathBuf};
     use serde::{Deserialize, Serialize};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
-    use inference_engine::pb::{ApproxNearestNeighborsResponse, RankedMoviesAndRepr, UsersRequest, MoviesRequest, RankedMovies};
+    use inference_engine::pb::{CandidatesResponse, RankedMoviesAndRepr, UsersRequest, MoviesRequest, RankedMovies};
     use inference_engine::pb::recommender_service_server::RecommenderService;
     use inference_engine::ranker_model_metadata::RankerModelMetadata;
+    use inference_engine::reranker_model_metadata::RerankerModelMetadata;
     use inference_engine::util::{get_top_k_desc_scores};
     use crate::helper::get_unique_user_and_first_timestamp;
 
@@ -245,9 +246,11 @@ mod post_training_analysis {
         //NOTE:  edit these for the models to analyze
         let q_ver: usize = 1;
         let r_ver: usize = 3;
+        let rr_ver: usize = 1;
 
         let query_model_version = Some(VersionChoice::Version(q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(r_ver as i64));
+        let reranker_model_version = Some(VersionChoice::Version(rr_ver as i64));
 
         let output_base_dir = get_bin_dir().unwrap().to_string_lossy().into_owned();
         let summary_output_dir = format!(
@@ -271,7 +274,7 @@ mod post_training_analysis {
 
         // calculate @k metrics for retrieval and ranking for given model versions
         let _ = calc_metrics_at_k(&harness,
-            query_model_version.clone(), ranker_model_version.clone(),
+            query_model_version.clone(), ranker_model_version.clone(), reranker_model_version.clone(),
             eval_top_k,
             &summary_output_dir, &parquet_output_dir).await?;
 
@@ -285,10 +288,17 @@ mod post_training_analysis {
         harness: &TestHarness,
         query_model_version: Option<VersionChoice>,
         ranker_model_version: Option<VersionChoice>,
+        reranker_model_version: Option<VersionChoice>,
         eval_top_k: usize,
         summary_output_dir: &str,
         parquet_output_dir: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+
+        let reranker_version_num: i64 = match reranker_model_version {
+            Some(VersionChoice::Version(v)) => v,
+            _ => harness.orchestrator.get_reranker_model_latest_version().await,
+        };
+
         let ranker_metadata = harness
             .orchestrator
             .get_or_fetch_ranker_metadata(ranker_model_version.clone())
@@ -296,6 +306,12 @@ mod post_training_analysis {
             .expect("error fetching ranker metadata");
         let ranker_batch_size = ranker_metadata.batch_size;
         let num_candidates = ranker_metadata.num_candidates;
+
+        let reranker_metadata = harness
+            .orchestrator
+            .get_or_fetch_reranker_metadata(Some(reranker_version_num))
+            .await
+            .expect("error fetching reranker metadata");
 
         // Enforce a true funnel (e.g., 100 -> 20) instead of inheriting ranker_top_k == 100
         let top_k = eval_top_k;
@@ -347,11 +363,12 @@ mod post_training_analysis {
         // no batch_size constraints for the query model or ANN requests
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone()).await?;
+                query_model_version.clone(), ranker_model_version.clone(),
+                reranker_model_version.clone()).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
         users_request.k = Some(num_candidates as u32);
         let ann_reqs = Request::new(users_request.clone());
-        let ann_res: ApproxNearestNeighborsResponse = harness.orchestrator
+        let ann_res: CandidatesResponse = harness.orchestrator
             ._approx_nearest_neighbors(ann_reqs).await?.into_inner();
         // length: n_users * num_candidates
         let candidate_movie_ids: Vec<i32> = ann_res.candidate_ids;
@@ -505,7 +522,9 @@ mod post_training_analysis {
             harness,
             query_model_version.clone(),
             ranker_model_version.clone(),
+            reranker_model_version.clone(),
             &ranker_metadata,
+            &reranker_metadata,
             num_candidates,
             top_k,
             &user_ids,
@@ -545,7 +564,9 @@ mod post_training_analysis {
             harness,
             query_model_version.clone(),
             ranker_model_version.clone(),
+            reranker_model_version.clone(),
             &ranker_metadata,
+            &reranker_metadata,
             top_k,
             parquet_output_dir,
             summary_output_dir,
@@ -556,6 +577,7 @@ mod post_training_analysis {
             harness,
             query_model_version.clone(),
             ranker_model_version.clone(),
+            reranker_model_version.clone(),
             &ranker_metadata,
             summary_output_dir,
         ).await?;
@@ -920,7 +942,8 @@ mod post_training_analysis {
     /// returns: Result<(Vec<i32, Global>, Vec<i32, Global>, Vec<f32, Global>), Box<dyn Error+Send+Sync, Global>>
     ///     (original_user_ids, new_user_ids, timestamps, ann.candidate_ids, ann.user_embeddings)
     async fn get_cold_start_users(harness: &TestHarness,
-        query_model_version:Option<VersionChoice>, ranker_model_version:Option<VersionChoice>)
+        query_model_version:Option<VersionChoice>, ranker_model_version:Option<VersionChoice>,
+        reranker_model_version:Option<VersionChoice>)
         -> Result<(Vec<i32>, Vec<i32>, Vec<i64>, Vec<i32>, Vec<f32>), Box<dyn std::error::Error + Send + Sync>> {
 
         let num_per_tier: usize = 167; // 167 * 3 tiers = 501 total
@@ -979,6 +1002,7 @@ mod post_training_analysis {
                 &first_timestamps,
                 query_model_version.clone(),
                 ranker_model_version.clone(),
+                reranker_model_version.clone()
             )
             .await.expect("Error trying to form UsersRequest");
 
@@ -992,7 +1016,7 @@ mod post_training_analysis {
         let searcher = harness.orchestrator._get_searcher();
 
         // returns num_candidates for each user
-        let res : Result<Response<ApproxNearestNeighborsResponse>, Status> =
+        let res : Result<Response<CandidatesResponse>, Status> =
             harness.orchestrator._approx_nearest_neighbors_impl(
                 tonic_request,
                 Some(&original_user_ids),
@@ -1000,8 +1024,8 @@ mod post_training_analysis {
                 &searcher,
             ).await;
 
-        let ann_res : Response<ApproxNearestNeighborsResponse> = res.expect("Error during request to Wuery and ANN search");
-        let ann : ApproxNearestNeighborsResponse = ann_res.into_inner();
+        let ann_res : Response<CandidatesResponse> = res.expect("Error during request to Wuery and ANN search");
+        let ann : CandidatesResponse = ann_res.into_inner();
 
         {
             debug_assert_eq!(n_sampled, original_user_ids.len());
@@ -1022,7 +1046,9 @@ mod post_training_analysis {
         harness: &TestHarness,
         query_model_version:Option<VersionChoice>,
         ranker_model_version:Option<VersionChoice>,
+        reranker_model_version:Option<VersionChoice>,
         ranker_model_metadata: &Arc<RankerModelMetadata>,
+        reranker_model_metadata: &Arc<RerankerModelMetadata>,
         top_k: usize,
         parquet_output_dir: &str,
         summary_output_dir: &str) -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -1041,7 +1067,7 @@ mod post_training_analysis {
             get_cold_start_users(
                 harness,
                 query_model_version.clone(),
-                ranker_model_version.clone()).await.expect("Error while simulating cold start users");
+                ranker_model_version.clone(), reranker_model_version.clone()).await.expect("Error while simulating cold start users");
 
         // concatenate the new user embeddings onto end of the original user_embeddings
         /*let mut new_user_embeddings_catalog: Vec<f32> = Vec::with_capacity(
@@ -1237,7 +1263,9 @@ mod post_training_analysis {
         harness: &TestHarness,
         query_model_version: Option<VersionChoice>,
         ranker_model_version: Option<VersionChoice>,
+        reranker_model_version: Option<VersionChoice>,
         ranker_metadata: &Arc<RankerModelMetadata>,
+        reranker_metadata: &Arc<RerankerModelMetadata>,
         _num_candidates: usize,
         top_k: usize,
         user_ids: &[i32],
@@ -1257,6 +1285,7 @@ mod post_training_analysis {
                 timestamps,
                 query_model_version.clone(),
                 ranker_model_version.clone(),
+                reranker_model_version.clone(),
             )
             .await?;
 
@@ -3467,6 +3496,7 @@ mod post_training_analysis {
         harness: &TestHarness,
         query_model_version:Option<VersionChoice>,
         ranker_model_version:Option<VersionChoice>,
+        reranker_model_version:Option<VersionChoice>,
         ranker_model_metadata: &Arc<RankerModelMetadata>,
         summary_output_dir: &str)
         -> Result<serde_json::Value, Box<dyn std::error::Error + Send + Sync>> {
@@ -3502,7 +3532,8 @@ mod post_training_analysis {
             &user_ids,
             &timestamps,
             query_model_version.clone(),
-            ranker_model_version.clone()
+            ranker_model_version.clone(),
+            reranker_model_version.clone()
         ).await.expect("error while forming UsersRequest");
 
         // returns harness.orchestrator.top_k results.  handles batching.

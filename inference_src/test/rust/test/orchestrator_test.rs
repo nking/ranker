@@ -95,7 +95,7 @@ mod orchestrator_tests {
 
     //bring the gRPC trait into scope so its methods (.predict) are visible
     use inference_engine::pb::recommender_service_server::RecommenderService;
-    use inference_engine::pb::{ApproxNearestNeighborsResponse, RankedMovies, UsersRequest};
+    use inference_engine::pb::{CandidatesResponse, RankedMovies, UsersRequest};
     use tonic::{Request, Response};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
     use inference_engine::user_history::{_testable_build_map_async, UserMapEntry};
@@ -121,6 +121,7 @@ mod orchestrator_tests {
 
         let query_model_version = Some(VersionChoice::Version(1));
         let ranker_model_version = Some(VersionChoice::Version(1));
+        let reranker_model_version = Some(VersionChoice::Version(1));
 
         let ranker_metadata =
             harness.orchestrator.get_or_fetch_ranker_metadata(ranker_model_version.clone())
@@ -138,7 +139,8 @@ mod orchestrator_tests {
 
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone()).await?;
+                query_model_version.clone(), ranker_model_version.clone(),
+                reranker_model_version.clone()).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
         users_request.k = Some(ranker_metadata.top_k as u32);
 
@@ -158,7 +160,8 @@ mod orchestrator_tests {
 
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone()).await?;
+                query_model_version.clone(), ranker_model_version.clone(),
+                reranker_model_version.clone()).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
         users_request.k = Some(num_candidates as u32); // returns num_candidates to be further scored by the ranker
 
@@ -166,7 +169,7 @@ mod orchestrator_tests {
         let results = harness.orchestrator
             ._approx_nearest_neighbors(ann_reqs).await;
         assert!(results.is_ok(), "Neighbor neighbors failed: {:?}", results.is_err());
-        let ann_res : ApproxNearestNeighborsResponse = results.unwrap().into_inner();
+        let ann_res : CandidatesResponse = results.unwrap().into_inner();
 
         let ann_movie_ids: Vec<i32> = ann_res.candidate_ids;
 
@@ -201,16 +204,19 @@ mod orchestrator_tests {
 
         let q_ver = 1;
         let r_ver = 1;
+        let rr_ver = 1;
 
         let query_model_version = Some(VersionChoice::Version(q_ver));
         let ranker_model_version = Some(VersionChoice::Version(r_ver));
+        let reranker_model_version = Some(VersionChoice::Version(rr_ver));
 
         let ranker_metadata =
             harness.orchestrator.get_or_fetch_ranker_metadata(ranker_model_version.clone())
                 .await.expect("error fetching ranker metadata");
 
         let users_req: UsersRequest = harness.orchestrator.get_users_request(
-            &user_ids, &tmp_timestamps, query_model_version, ranker_model_version)
+            &user_ids, &tmp_timestamps, query_model_version, ranker_model_version,
+            reranker_model_version)
             .await?.into_inner();
 
         let temp_vec: Vec<&str> = harness.ratings_uris.iter().map(|s| s.as_str()).collect();
@@ -235,7 +241,8 @@ mod orchestrator_tests {
             n_users: 1,
             k : None,
             query_model_version: Some(q_ver),
-            ranker_model_version: Some(r_ver)
+            ranker_model_version: Some(r_ver),
+            reranker_model_version: Some(rr_ver)
         };
 
         let tonic_req = tonic::Request::new(mock_single_request);
@@ -263,7 +270,8 @@ mod orchestrator_tests {
             n_users: 2,
             k : Some(ranker_metadata.top_k as u32),
             query_model_version: Some(1),
-            ranker_model_version: Some(1)
+            ranker_model_version: Some(1),
+            reranker_model_version: Some(1)
         };
 
         let tonic_req = tonic::Request::new(mock_batch_request);

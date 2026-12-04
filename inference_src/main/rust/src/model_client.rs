@@ -1,26 +1,20 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::path::{Path};
+use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
+use reranker_prompt::movie_catalog::MovieCatalog;
+use reranker_prompt::reranker_prompt_formatter::RerankerPromptFormatter;
 use serde::Deserialize;
 use tokenizers::utils::padding::{PaddingDirection, PaddingParams, PaddingStrategy};
 use tokenizers::utils::truncation::{TruncationDirection, TruncationParams, TruncationStrategy};
 use tokenizers::Tokenizer;
-
-#[derive(Debug, Deserialize)]
-struct TokenizerConfig {
-    pad_token: Option<String>,
-    eos_token: Option<String>,
-}
-
-use arc_swap::ArcSwap;
 use tonic::transport::{Channel, Endpoint};
-use reranker_prompt::movie_catalog::MovieCatalog;
-use reranker_prompt::reranker_prompt_formatter::RerankerPromptFormatter;
+
 use crate::pb::{MoviesRequest, UsersRequest};
 use crate::query_model_metadata::QueryModelMetadata;
 use crate::ranker_graph_builder::JraphGraph;
@@ -50,6 +44,12 @@ const CLIENT_CONNECT_TIMEOUT: u64 = 5;
 const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 
 type BoxError = Box<dyn Error + Send + Sync>;
+
+#[derive(Debug, Deserialize)]
+struct TokenizerConfig {
+    pad_token: Option<String>,
+    eos_token: Option<String>,
+}
 
 #[derive(Debug)]
 pub struct QueryModelClient {
@@ -109,7 +109,7 @@ pub struct RerankerModelClient {
     models_path: String,
     model_name: String, // for Triton model latest-version / readiness calls
     shared_movie_catalog: Arc<MovieCatalog>,
-    movie_tiers_path : String
+    movie_tiers_path: String,
 }
 
 fn extract_f32_from_tensor_proto(
@@ -137,7 +137,8 @@ fn extract_f32_from_tensor_proto(
         Err(format!(
             "Error: Tensor '{}' contained neither float_val nor tensor_content",
             label
-        ).into())
+        )
+            .into())
     }
 }
 
@@ -196,7 +197,7 @@ impl QueryModelClient {
     pub async fn get_or_fetch_metadata(
         &self,
         query_model_version_choice: Option<VersionChoice>,
-    ) -> Result<Arc<QueryModelMetadata>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Arc<QueryModelMetadata>, BoxError> {
         let query_version_num: i64 = match query_model_version_choice {
             Some(VersionChoice::Version(v)) => v,
             _ => {
@@ -210,9 +211,8 @@ impl QueryModelClient {
         };
 
         // Fast lock-free read
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&query_version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&query_version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         // Acquire write lock + double-check to avoid duplicate disk loads under concurrency
@@ -221,9 +221,8 @@ impl QueryModelClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&query_version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&query_version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         let query_metadata_uri =
@@ -232,7 +231,7 @@ impl QueryModelClient {
 
         self.model_metadata_dict.rcu(|current_map| {
             let mut new_map = (**current_map).clone();
-            new_map.insert(query_version_num, new_metadata_arc.clone());
+            new_map.insert(query_version_num, Arc::clone(&new_metadata_arc));
             Arc::new(new_map)
         });
 
@@ -244,11 +243,10 @@ impl QueryModelClient {
         &self,
         request: UsersRequest,
         query_model_version_choice: Option<VersionChoice>,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Vec<f32>, BoxError> {
         let n_valid_users: usize = request.n_users as usize;
 
-        let predict_req =
-            build_query_model_inputs(request, query_model_version_choice.clone());
+        let predict_req = build_query_model_inputs(request, query_model_version_choice.clone());
         let query_metadata = self
             .get_or_fetch_metadata(query_model_version_choice)
             .await?;
@@ -352,7 +350,7 @@ impl RankerModelClient {
     pub async fn get_or_fetch_metadata(
         &self,
         ranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<Arc<RankerModelMetadata>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Arc<RankerModelMetadata>, BoxError> {
         let ranker_version_num: i64 = match ranker_model_version_choice {
             Some(VersionChoice::Version(v)) => v,
             _ => {
@@ -366,9 +364,8 @@ impl RankerModelClient {
         };
 
         // Fast lock-free read
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&ranker_version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&ranker_version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         // Acquire write lock + double-check
@@ -377,9 +374,8 @@ impl RankerModelClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&ranker_version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&ranker_version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         let filename = if self.ranker_serving_is_batched {
@@ -395,7 +391,7 @@ impl RankerModelClient {
 
         self.model_metadata_dict.rcu(|current_map| {
             let mut new_map = (**current_map).clone();
-            new_map.insert(ranker_version_num, new_metadata_arc.clone());
+            new_map.insert(ranker_version_num, Arc::clone(&new_metadata_arc));
             Arc::new(new_map)
         });
 
@@ -436,7 +432,7 @@ impl RankerModelClient {
         padded_super_graph: JraphGraph,
         embed_len: usize,
         ranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), BoxError> {
         let predict_req = build_graph_ranker_diagnostics_proto_inputs(
             padded_super_graph,
             embed_len,
@@ -513,7 +509,7 @@ impl CandidateModelClient {
     pub async fn get_or_fetch_metadata(
         &self,
         model_version_choice: Option<VersionChoice>,
-    ) -> Result<Arc<QueryModelMetadata>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Arc<QueryModelMetadata>, BoxError> {
         let version_num: i64 = match model_version_choice {
             Some(VersionChoice::Version(v)) => v,
             _ => {
@@ -527,9 +523,8 @@ impl CandidateModelClient {
         };
 
         // Fast lock-free read
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         // Acquire write lock + double-check
@@ -538,9 +533,8 @@ impl CandidateModelClient {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        let map = self.model_metadata_dict.load();
-        if let Some(meta) = map.get(&version_num) {
-            return Ok(meta.clone());
+        if let Some(meta) = self.model_metadata_dict.load().get(&version_num) {
+            return Ok(Arc::clone(meta));
         }
 
         let metadata_uri =
@@ -549,7 +543,7 @@ impl CandidateModelClient {
 
         self.model_metadata_dict.rcu(|current_map| {
             let mut new_map = (**current_map).clone();
-            new_map.insert(version_num, new_metadata_arc.clone());
+            new_map.insert(version_num, Arc::clone(&new_metadata_arc));
             Arc::new(new_map)
         });
 
@@ -576,14 +570,14 @@ impl CandidateModelClient {
         &self,
         request: MoviesRequest,
         candidate_model_version_choice: Option<VersionChoice>,
-    ) -> Result<Vec<f32>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Vec<f32>, BoxError> {
         let n_valid_movies: usize = request.n_movies as usize;
 
         let predict_req =
             build_candidate_model_inputs(request, candidate_model_version_choice.clone());
         let metadata = self
             .get_or_fetch_metadata(candidate_model_version_choice)
-            .await.expect("Error getting candidate metadata");
+            .await?;
 
         let response = self.client.clone().predict(predict_req).await?;
         let inner_response = response.into_inner();
@@ -594,8 +588,7 @@ impl CandidateModelClient {
             .next()
             .ok_or("Error: TFS response from candidate model contained no outputs")?;
 
-        let mut flat_embedding = extract_f32_from_tensor_proto(tensor_proto, &key)
-            .expect("Error creating tensor proto");
+        let mut flat_embedding = extract_f32_from_tensor_proto(tensor_proto, &key)?;
         let valid_len = n_valid_movies * metadata.embed_len;
         if flat_embedding.len() > valid_len {
             flat_embedding.truncate(valid_len);
@@ -605,9 +598,60 @@ impl CandidateModelClient {
     }
 }
 
+fn load_reranker_bundle(
+    models_path: &str,
+    version_num: i64,
+    shared_movie_catalog: Arc<MovieCatalog>,
+    movie_tiers_path: &str,
+) -> Result<Arc<RerankerBundle>, BoxError> {
+    let metadata_uri =
+        resolve_triton_metadata_uri(models_path, version_num, "training_hyperparameters.json");
+    let metadata = Arc::new(RerankerModelMetadata::load_from_file(&metadata_uri)?);
+
+    let tokenizer = Arc::new(load_reranker_tokenizer(
+        models_path,
+        version_num,
+        metadata.max_seq_token_length,
+    )?);
+
+    let (query_yaml_path, passages_yaml_path) =
+        _get_prompt_yaml_paths(version_num, models_path)?;
+
+    // `top_k` in RerankerPromptFormatter is the number of input candidates rendered in the prompt
+    // (e.g., 20), NOT `eval_top_k` (e.g., 5).
+    let prompt_formatter = RerankerPromptFormatter::from_catalog_and_yaml_files(
+        shared_movie_catalog,
+        movie_tiers_path,
+        &query_yaml_path,
+        &passages_yaml_path,
+        metadata.emb_placeholder_token.clone(),
+        metadata.max_prompt_history,
+        metadata.num_candidates,
+    )?;
+
+    Ok(Arc::new(RerankerBundle {
+        metadata,
+        tokenizer,
+        prompt_formatter: Arc::new(prompt_formatter),
+    }))
+}
+
 impl RerankerModelClient {
-    pub async fn new(uri: String, reranker_models_path: String, movie_path: impl AsRef<Path>,
-        movie_tiers_path: impl AsRef<Path>) -> Self {
+    pub async fn new(
+        uri: String,
+        reranker_models_path: String,
+        movie_path: impl AsRef<Path>,
+        movie_tiers_path: impl AsRef<Path>,
+    ) -> Self {
+        let movie_path_str = movie_path
+            .as_ref()
+            .to_str()
+            .expect("Non-UTF-8 movie_path");
+        let movie_tiers_path_str = movie_tiers_path
+            .as_ref()
+            .to_str()
+            .expect("Non-UTF-8 movie_tiers_path")
+            .to_string();
 
         let endpoint = Endpoint::from_shared(uri).expect("Invalid URI format");
 
@@ -648,47 +692,21 @@ impl RerankerModelClient {
         versions.sort_unstable();
         let latest_ver = *versions.last().unwrap();
 
-        let reranker_metadata_uri = resolve_triton_metadata_uri(
-            &reranker_models_path,
-            latest_ver,
-            "training_hyperparameters.json",
+        let movies_db: Arc<MovieCatalog> = Arc::new(
+            MovieCatalog::from_parquet(movie_path_str)
+                .expect("Error while reading movie_path into MovieCatalog"),
         );
-        let metadata_str = reranker_metadata_uri.as_str();
-        let reranker_metadata = RerankerModelMetadata::load_from_file(
-            metadata_str).expect("Error while reading reranker metadata");
 
-        let tokenizer = load_reranker_tokenizer(
+        let bundle = load_reranker_bundle(
             &reranker_models_path,
             latest_ver,
-            reranker_metadata.max_seq_token_length,
-        ).expect("Error while loading reranker tokenizer");
-
-        let movies_db : Arc<MovieCatalog> = Arc::new(MovieCatalog::from_parquet(movie_path)
-            .expect("Error while reading movie_path into MovieCatalog"));
-
-        let (query_yaml_path, passages_yaml_path) = _get_prompt_yaml_paths(
-            latest_ver, &reranker_models_path).expect("Error getting prompt yaml paths");
-
-        //reranker_prompt_formatter_dict
-        let prompt_formatter : RerankerPromptFormatter =
-            RerankerPromptFormatter::from_catalog_and_yaml_files(
-                Arc::clone(&movies_db),
-                &movie_tiers_path,
-                &query_yaml_path,
-                &passages_yaml_path,
-                reranker_metadata.emb_placeholder_token.clone(),
-                reranker_metadata.max_prompt_history,
-                reranker_metadata.eval_top_k
-            ).expect("Error while constructin RerankerPromptFormatter");
-
-        let bundle : RerankerBundle = RerankerBundle {
-            metadata: Arc::new(reranker_metadata),
-            tokenizer: Arc::new(tokenizer),
-            prompt_formatter: Arc::new(prompt_formatter)
-        };
+            Arc::clone(&movies_db),
+            &movie_tiers_path_str,
+        )
+            .expect("Error while loading initial RerankerBundle");
 
         let mut initial_dict = HashMap::new();
-        initial_dict.insert(latest_ver, Arc::new(bundle));
+        initial_dict.insert(latest_ver, bundle);
 
         Self {
             client: triton_client,
@@ -696,9 +714,9 @@ impl RerankerModelClient {
             bundle_write_lock: Mutex::new(()),
             model_latest_version: AtomicI64::new(latest_ver),
             models_path: reranker_models_path,
-            model_name : model_name,
-            shared_movie_catalog: movies_db, // shared by the prompt_formatters
-            movie_tiers_path : movie_tiers_path
+            model_name,
+            shared_movie_catalog: movies_db,
+            movie_tiers_path: movie_tiers_path_str,
         }
     }
 
@@ -720,57 +738,33 @@ impl RerankerModelClient {
         }
     }
 
-    pub async fn get_or_fetch_bundle(&self, model_version: Option<i64>) -> Result<Arc<RerankerBundle>, BoxError> {
-
+    pub async fn get_or_fetch_bundle(
+        &self,
+        model_version: Option<i64>,
+    ) -> Result<Arc<RerankerBundle>, BoxError> {
         let version_num = self.resolve_version(model_version).await?;
 
         // 1. Lock-free fast path
-        if let Some(tok) = self.bundle_dict.load().get(&version_num) {
-            return Ok(Arc::clone(tok));
+        if let Some(bundle) = self.bundle_dict.load().get(&version_num) {
+            return Ok(Arc::clone(bundle));
         }
 
-        // create new bundle and add to hashmap
-
-        // Serialize cache-miss load with `tokenizer_write_lock` (pure sync work under lock)
-        let _guard = self.bundle_write_lock.lock()
+        // 2. Serialize cache-miss load with `bundle_write_lock` + double-check
+        let _guard = self
+            .bundle_write_lock
+            .lock()
             .unwrap_or_else(|e| e.into_inner());
 
-        // metadata
-        let metadata_uri = resolve_triton_metadata_uri(
+        if let Some(bundle) = self.bundle_dict.load().get(&version_num) {
+            return Ok(Arc::clone(bundle));
+        }
+
+        let bundle = load_reranker_bundle(
             &self.models_path,
             version_num,
-            "training_hyperparameters.json",
-        );
-        let metadata = Arc::new(RerankerModelMetadata::load_from_file(&metadata_uri)?);
-
-        // tokenizer
-        let tokenizer = Arc::new(load_reranker_tokenizer(
-            &self.models_path,
-            version_num,
-            metadata.max_seq_token_length,
-        )?);
-
-        // prompt formatter
-        let (query_yaml_path, passages_yaml_path) = _get_prompt_yaml_paths(
-            version_num, &*self.models_path).expect("Error getting prompt yaml paths");
-
-        //reranker_prompt_formatter_dict
-        let prompt_formatter : RerankerPromptFormatter =
-            RerankerPromptFormatter::from_catalog_and_yaml_files(
-                Arc::clone(&self.shared_movie_catalog),
-                &self.movie_tiers_path,
-                &query_yaml_path,
-                &passages_yaml_path,
-                metadata.emb_placeholder_token.clone(),
-                metadata.max_prompt_history,
-                metadata.eval_top_k
-            ).expect("Error while constructin RerankerPromptFormatter");
-
-        let bundle = Arc::new(RerankerBundle {
-            metadata: metadata,
-            tokenizer: tokenizer,
-            prompt_formatter: Arc::new(prompt_formatter)
-        });
+            Arc::clone(&self.shared_movie_catalog),
+            &self.movie_tiers_path,
+        )?;
 
         self.bundle_dict.rcu(|current_map| {
             let mut new_map = (**current_map).clone();
@@ -778,6 +772,7 @@ impl RerankerModelClient {
             Arc::new(new_map)
         });
 
+        drop(_guard);
         Ok(bundle)
     }
 
@@ -787,14 +782,8 @@ impl RerankerModelClient {
         &self,
         model_version: Option<i64>,
     ) -> Result<Arc<Tokenizer>, BoxError> {
-
-        let version_num = self.resolve_version(model_version).await?;
-
-        let err_msg = format!("Error while fetching reranker bundle for version{}", version_num);
-        let bundle = self.get_or_fetch_bundle(model_version).await
-            .expect(&*err_msg);
-
-        Ok(bundle.tokenizer)
+        let bundle = self.get_or_fetch_bundle(model_version).await?;
+        Ok(Arc::clone(&bundle.tokenizer))
     }
 
     /// Gets `(query_yaml_path, passages_yaml_path)` from the reranker model version directory,
@@ -804,36 +793,23 @@ impl RerankerModelClient {
         model_version: Option<i64>,
     ) -> Result<(String, String), BoxError> {
         let version_num = self.resolve_version(model_version).await?;
-
-        _get_prompt_yaml_paths(version_num, &*self.models_path)
+        _get_prompt_yaml_paths(version_num, &self.models_path)
     }
 
     pub async fn get_or_fetch_metadata(
         &self,
         model_version: Option<i64>,
     ) -> Result<Arc<RerankerModelMetadata>, BoxError> {
-
-        let version_num = self.resolve_version(model_version).await?;
-
-        let err_msg = format!("Error while fetching reranker bundle for version{}", version_num);
-        let bundle = self.get_or_fetch_bundle(model_version).await
-            .expect(&*err_msg);
-
-        Ok(bundle.metadata)
+        let bundle = self.get_or_fetch_bundle(model_version).await?;
+        Ok(Arc::clone(&bundle.metadata))
     }
 
     pub async fn get_or_fetch_prompt_formatter(
         &self,
         model_version: Option<i64>,
     ) -> Result<Arc<RerankerPromptFormatter>, BoxError> {
-
-        let version_num = self.resolve_version(model_version).await?;
-
-        let err_msg = format!("Error while fetching reranker bundle for version{}", version_num);
-        let bundle = self.get_or_fetch_bundle(model_version).await
-            .expect(&*err_msg);
-
-        Ok(bundle.prompt_formatter)
+        let bundle = self.get_or_fetch_bundle(model_version).await?;
+        Ok(Arc::clone(&bundle.prompt_formatter))
     }
 
     pub async fn update_latest_model_version(&self) -> Result<i64, BoxError> {
@@ -927,7 +903,10 @@ impl RerankerModelClient {
                 if scores.len() != expected_out_len {
                     return Err(format!(
                         "Triton output length mismatch: expected {} ({}x{}), got {}",
-                        expected_out_len, batch_size, model_metadata.num_candidates, scores.len()
+                        expected_out_len,
+                        batch_size,
+                        model_metadata.num_candidates,
+                        scores.len()
                     )
                         .into());
                 }
@@ -953,13 +932,17 @@ impl RerankerModelClient {
             }
         }
 
-        Err("Error: Triton ModelInferResponse contained neither raw_output_contents nor fp32_contents".into())
+        Err(
+            "Error: Triton ModelInferResponse contained neither raw_output_contents nor fp32_contents"
+                .into(),
+        )
     }
-
 }
 
-fn _get_prompt_yaml_paths(model_version: i64, models_path: &str) -> Result<(String, String), BoxError> {
-
+fn _get_prompt_yaml_paths(
+    model_version: i64,
+    models_path: &str,
+) -> Result<(String, String), BoxError> {
     let version_dir = Path::new(models_path).join(model_version.to_string());
     let root_dir = Path::new(models_path);
 
@@ -973,7 +956,6 @@ fn _get_prompt_yaml_paths(model_version: i64, models_path: &str) -> Result<(Stri
 
     Ok((resolve_yaml("query*.yaml")?, resolve_yaml("passages*.yaml")?))
 }
-
 
 /// Loads `tokenizer.json` from `{models_path}/{model_version}` (falling back to `{models_path}`)
 /// and configures LEFT padding + RIGHT truncation at `max_seq_token_length` to match
@@ -1384,6 +1366,7 @@ impl IntoTensorProto for Vec<i32> {
             ..Default::default()
         }
     }
+
     fn into_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         TensorProto {
@@ -1406,6 +1389,7 @@ impl IntoTensorProto for Vec<i32> {
             ..Default::default()
         }
     }
+
     fn into_64bit_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         let int64_vals: Vec<i64> = self.into_iter().map(|x| x as i64).collect();
@@ -1448,6 +1432,7 @@ impl IntoTensorProto for Vec<f32> {
             ..Default::default()
         }
     }
+
     fn into_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         TensorProto {
@@ -1470,6 +1455,7 @@ impl IntoTensorProto for Vec<f32> {
             ..Default::default()
         }
     }
+
     fn into_64bit_tensor2d(self) -> TensorProto {
         unimplemented!("use default 32 bit Vec<f32>")
     }
@@ -1492,6 +1478,7 @@ impl IntoTensorProto for Vec<bool> {
             ..Default::default()
         }
     }
+
     fn into_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         TensorProto {
@@ -1514,6 +1501,7 @@ impl IntoTensorProto for Vec<bool> {
             ..Default::default()
         }
     }
+
     fn into_64bit_tensor2d(self) -> TensorProto {
         unimplemented!("Conversion to 64-bit tensor is invalid for Vec<bool>")
     }
@@ -1535,6 +1523,7 @@ impl IntoTensorProto for Vec<i64> {
             ..Default::default()
         }
     }
+
     fn into_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         TensorProto {
@@ -1556,6 +1545,7 @@ impl IntoTensorProto for Vec<i64> {
             ..Default::default()
         }
     }
+
     fn into_64bit_tensor2d(self) -> TensorProto {
         self.into_tensor2d()
     }
@@ -1578,6 +1568,7 @@ impl IntoTensorProto for Vec<String> {
             ..Default::default()
         }
     }
+
     fn into_tensor2d(self) -> TensorProto {
         let size = self.len() as i64;
         let bytes_data: Vec<Vec<u8>> = self.into_iter().map(|s| s.into_bytes()).collect();
@@ -1600,6 +1591,7 @@ impl IntoTensorProto for Vec<String> {
             ..Default::default()
         }
     }
+
     fn into_64bit_tensor2d(self) -> TensorProto {
         unimplemented!("Conversion to 64-bit tensor is invalid for Vec<String>")
     }

@@ -31,6 +31,7 @@ struct Harness {
     output_file_path: String,
     q_ver: usize,
     r_ver: usize,
+    rr_ver: usize
 }
 
 #[derive(PartialEq, Eq, Hash, Debug)]
@@ -46,6 +47,7 @@ impl Harness {
 
         let q_ver: usize = 1;
         let r_ver: usize = 3;
+        let rr_ver : usize = 1;
 
         let config_path = get_config_json_uri().to_string();
         let config =
@@ -178,6 +180,7 @@ impl Harness {
             output_file_path: parquet_output_path,
             q_ver,
             r_ver,
+            rr_ver
         }
     }
 }
@@ -252,6 +255,7 @@ mod write_reranker_parquet {
 
         let query_model_version = Some(VersionChoice::Version(harness.q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(harness.r_ver as i64));
+        let reranker_model_version = Some(VersionChoice::Version(harness.rr_ver as i64));
 
         let ranker_metadata = harness
             .orchestrator
@@ -345,6 +349,7 @@ mod write_reranker_parquet {
                     chunk_timestamps,
                     query_model_version.clone(),
                     ranker_model_version.clone(),
+                    reranker_model_version.clone(),
                 )
                 .await?;
             let users_request: UsersRequest = tonic_request.into_inner();
@@ -451,6 +456,7 @@ mod write_reranker_parquet {
 
         let query_model_version = Some(VersionChoice::Version(harness.q_ver as i64));
         let ranker_model_version = Some(VersionChoice::Version(harness.r_ver as i64));
+        let reranker_model_version = Some(VersionChoice::Version(harness.rr_ver as i64));
 
         let ranker_metadata = harness
             .orchestrator
@@ -629,6 +635,7 @@ mod write_reranker_parquet {
                     chunk_timestamps,
                     query_model_version.clone(),
                     ranker_model_version.clone(),
+                    reranker_model_version.clone()
                 )
                 .await?;
 
