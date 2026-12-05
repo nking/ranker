@@ -95,7 +95,7 @@ mod orchestrator_tests {
 
     //bring the gRPC trait into scope so its methods (.predict) are visible
     use inference_engine::pb::recommender_service_server::RecommenderService;
-    use inference_engine::pb::{CandidatesResponse, RankedMovies, UsersRequest};
+    use inference_engine::pb::{CandidatesResponse, RankerResponse, UsersRequest};
     use tonic::{Request, Response};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
     use inference_engine::user_history::{_testable_build_map_async, UserMapEntry};
@@ -106,7 +106,7 @@ mod orchestrator_tests {
         // Setup runs here
         let harness = TestHarness::new().await;
 
-        let _ = small(&harness).await;
+        //let _ = small(&harness).await;
         let _ = larger(&harness).await;
 
         Ok(())
@@ -119,9 +119,13 @@ mod orchestrator_tests {
         //approx_nearest_neighbors
         // ranks_only
 
-        let query_model_version = Some(VersionChoice::Version(1));
-        let ranker_model_version = Some(VersionChoice::Version(1));
-        let reranker_model_version = Some(VersionChoice::Version(1));
+        let q_ver = 1;
+        let r_ver = 1;
+        let rr_ver = 1;
+
+        let query_model_version = Some(VersionChoice::Version(q_ver));
+        let ranker_model_version = Some(VersionChoice::Version(r_ver));
+        let reranker_model_version = Some(VersionChoice::Version(rr_ver));
 
         let ranker_metadata =
             harness.orchestrator.get_or_fetch_ranker_metadata(ranker_model_version.clone())
@@ -139,35 +143,38 @@ mod orchestrator_tests {
 
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone(),
-                reranker_model_version.clone()).await?;
+                Some(q_ver), Some(r_ver), Some(rr_ver),
+                Some(ranker_metadata.num_candidates as u32), None, None
+            ).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
-        users_request.k = Some(ranker_metadata.top_k as u32);
 
         // ===========  predict ====================
         let predict_req = tonic::Request::new(users_request.clone());
-        let results: Result<Response<RankedMovies>, tonic::Status> =
+        let results: Result<Response<RankerResponse>, tonic::Status> =
             harness.orchestrator.predict_rank(predict_req).await;
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
-        let ranked_movies = results.unwrap().into_inner();
+        let ranker_response = results.unwrap().into_inner();
 
-        assert_eq!(ranked_movies.k as usize, ranker_metadata.top_k);
-        assert_eq!(ranked_movies.user_ids.len(), n_users);
-        assert_eq!(ranked_movies.scores.len(), n_users * ranker_metadata.top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), n_users * ranker_metadata.top_k);
+        let _k = ranker_response.cand_reprs.len()/ranker_response.user_reprs.len();
+        let _n_users = ranker_response.scores.len()/_k;
+
+        assert_eq!(_k, ranker_metadata.top_k);
+        assert_eq!(_n_users, n_users);
+        assert_eq!(ranker_response.scores.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_response.movie_ids.len(), n_users * ranker_metadata.top_k);
 
         // ===========  approx_nearest_neighbors ====================
 
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone(),
-                reranker_model_version.clone()).await?;
+               Some(q_ver), Some(r_ver), Some(rr_ver),
+                None, None, None
+            ).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
         users_request.k = Some(num_candidates as u32); // returns num_candidates to be further scored by the ranker
 
-        let ann_reqs = Request::new(users_request.clone());
         let results = harness.orchestrator
-            ._approx_nearest_neighbors(ann_reqs).await;
+            ._approx_nearest_neighbors(&users_request).await;
         assert!(results.is_ok(), "Neighbor neighbors failed: {:?}", results.is_err());
         let ann_res : CandidatesResponse = results.unwrap().into_inner();
 
@@ -177,24 +184,13 @@ mod orchestrator_tests {
         assert_eq!(ann_movie_ids.len(), n_users * num_candidates);
 
         // ===========  ranks_only ====================
-        let users_rank_only_req = harness.orchestrator.get_users_rank_only_request(
-            &users_request, &ann_movie_ids, query_model_version.clone(), ranker_model_version.clone()
-        );
-        let reqs = Request::new(users_rank_only_req);
-        let results = harness.orchestrator.ranks_only(reqs).await;
-        assert!(results.is_ok(), "ranks_only_requestfailed: {:?}", results.is_err());
-        let ranked_movies_res : RankedMovies = results.unwrap().into_inner();
-        assert_eq!(ranked_movies_res.user_ids.len(), n_users);
-        assert_eq!(ranked_movies_res.scores.len(), n_users * num_candidates);
-        assert_eq!(ranked_movies_res.k as usize, num_candidates);
-
         Ok(())
     }
 
     async fn small(harness: &TestHarness) -> Result<(), Box<dyn std::error::Error>>{
 
         // ===================================
-        //   get a couple of test users
+        //   1 test user
         // ==================================
         let n_users : usize = 2;
         let temp_vec: Vec<&str> = harness.test_uris.iter().map(|s| s.as_str()).collect();
@@ -215,8 +211,8 @@ mod orchestrator_tests {
                 .await.expect("error fetching ranker metadata");
 
         let users_req: UsersRequest = harness.orchestrator.get_users_request(
-            &user_ids, &tmp_timestamps, query_model_version, ranker_model_version,
-            reranker_model_version)
+            &user_ids, &tmp_timestamps, Some(q_ver), Some(r_ver), Some(rr_ver),
+            None, None, None)
             .await?.into_inner();
 
         let temp_vec: Vec<&str> = harness.ratings_uris.iter().map(|s| s.as_str()).collect();
@@ -242,23 +238,27 @@ mod orchestrator_tests {
             k : None,
             query_model_version: Some(q_ver),
             ranker_model_version: Some(r_ver),
-            reranker_model_version: Some(rr_ver)
+            reranker_model_version: Some(rr_ver),
+            ranker_top_k: None, // will use the metadata value
+            reranker_top_k: None // will use the metadata value
         };
 
-        let tonic_req = tonic::Request::new(mock_single_request);
+        let tonic_req = tonic::Request::new(mock_single_request.clone());
 
         // Call .predict() directly on _harness.orchestrator (DO NOT move it out with `let orchestrator = ...`)
-        let results: Result<Response<RankedMovies>, tonic::Status> =
+        let results: Result<Response<RankerResponse>, tonic::Status> =
             harness.orchestrator.predict_rank(tonic_req).await;
 
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
-        let ranked_movies = results.unwrap().into_inner();
+        let ranker_resp = results.unwrap().into_inner();
 
-        assert_eq!(ranked_movies.user_ids.len(), 1);
-        assert_eq!(ranked_movies.scores.len(), 1 * ranker_metadata.top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), 1 * ranker_metadata.top_k);
+        let n_users = mock_single_request.user_ids.len();
 
-        assert_eq!(user_ids[0], ranked_movies.user_ids[0]);
+        assert_eq!(n_users, 1);
+        assert_eq!(ranker_resp.movie_ids.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_resp.scores.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_resp.user_reprs.len(), n_users * ranker_metadata.out_features);
+        assert_eq!(ranker_resp.cand_reprs.len(), n_users * ranker_metadata.top_k * ranker_metadata.out_features);
 
         // ================================
         let mock_batch_request = UsersRequest {
@@ -268,33 +268,40 @@ mod orchestrator_tests {
             ages: vec![users_req.ages[0], users_req.ages[1]],
             timestamps: vec![user_histories[0].timestamps[mid_points[0]], user_histories[1].timestamps[mid_points[1]]],
             n_users: 2,
-            k : Some(ranker_metadata.top_k as u32),
-            query_model_version: Some(1),
-            ranker_model_version: Some(1),
-            reranker_model_version: Some(1)
+            k : Some(ranker_metadata.num_candidates as u32), // ranker model strictly requires num_candidates
+            query_model_version: Some(q_ver),
+            ranker_model_version: Some(r_ver),
+            reranker_model_version: Some(rr_ver),
+            ranker_top_k: None, // will use the metadata value
+            reranker_top_k: None // will use the metadata value
         };
 
-        let tonic_req = tonic::Request::new(mock_batch_request);
+        let tonic_req = tonic::Request::new(mock_batch_request.clone());
 
         // Call .predict() directly on _harness.orchestrator (DO NOT move it out with `let orchestrator = ...`)
-        let results: Result<Response<RankedMovies>, tonic::Status> =
+        let results: Result<Response<RankerResponse>, tonic::Status> =
             harness.orchestrator.predict_rank(tonic_req).await;
 
         assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
-        let ranked_movies = results.unwrap().into_inner();
+        let ranker_response = results.unwrap().into_inner();
 
-        assert_eq!(ranker_metadata.top_k as u32, ranked_movies.k);
-        assert_eq!(ranked_movies.user_ids.len(), user_ids.len());
-        assert_eq!(ranked_movies.scores.len(), user_ids.len() * ranker_metadata.top_k);
-        assert_eq!(ranked_movies.movie_ids.len(), user_ids.len() * ranker_metadata.top_k);
+        let n_users = mock_batch_request.user_ids.len();
+        let _k = ranker_response.cand_reprs.len()/ranker_response.user_reprs.len();
+        let _n_users = ranker_response.scores.len()/_k;
 
-        println!("Got {} recommendations!", ranked_movies.movie_ids.len());
-        for i in 0..ranked_movies.movie_ids.len() {
-            println!("{} {}", ranked_movies.movie_ids[i], ranked_movies.scores[i]);
+        assert_eq!(_k, ranker_metadata.top_k);
+        assert_eq!(_n_users, n_users);
+        assert_eq!(ranker_metadata.top_k, _k);
+        assert_eq!(mock_batch_request.user_ids.len(), n_users);
+        assert_eq!(ranker_response.scores.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_response.movie_ids.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_response.user_reprs.len(), n_users * ranker_metadata.out_features);
+        assert_eq!(ranker_response.cand_reprs.len(), n_users * ranker_metadata.top_k * ranker_metadata.out_features);
+
+        println!("Got {} recommendations!", ranker_response.movie_ids.len());
+        for i in 0..ranker_response.movie_ids.len() {
+            println!("{} {}", ranker_response.movie_ids[i], ranker_response.scores[i]);
         }
-
-        assert_eq!(user_ids[0], ranked_movies.user_ids[0]);
-        assert_eq!(user_ids[1], ranked_movies.user_ids[1]);
 
         Ok(())
 

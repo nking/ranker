@@ -550,3 +550,47 @@ pub fn resolve_unique_file(
             .into()
     })
 }
+
+pub fn build_tfs_metadata_uri(
+    saved_models_uri: &str,
+    model_version_num: i64,
+    filename: &str,
+) -> String {
+    format!(
+        "{}/{}/assets.extra/{}",
+        saved_models_uri.trim_end_matches('/'),
+        model_version_num,
+        filename
+    )
+}
+
+fn build_triton_metadata_uri(
+    triton_models_uri: &str,
+    model_version_num: i64,
+    filename: &str,
+) -> String {
+    format!(
+        "{}/{}/{}",
+        triton_models_uri.trim_end_matches('/'),
+        model_version_num,
+        filename
+    )
+}
+
+/// Checks `{triton_models_uri}/{version}/{filename}` first; if not present on disk,
+/// falls back to `{triton_models_uri}/{filename}` (the layout emitted by `export.py`).
+pub fn resolve_triton_metadata_uri(
+    triton_models_uri: &str,
+    model_version_num: i64,
+    filename: &str,
+) -> String {
+    let versioned = build_triton_metadata_uri(triton_models_uri, model_version_num, filename);
+    if Path::new(&versioned).exists() {
+        return versioned;
+    }
+    let root_level = format!("{}/{}", triton_models_uri.trim_end_matches('/'), filename);
+    if Path::new(&root_level).exists() {
+        return root_level;
+    }
+    versioned
+}

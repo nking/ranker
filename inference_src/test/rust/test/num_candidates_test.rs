@@ -126,14 +126,20 @@ mod num_candidates_tests {
         the ANN search k must be to return a significant number of tier==2 movies such that
         after ranked, the top_k could possibly have tier==2 recommendations in them.
          */
+        let q_ver = 1;
+        let r_ver = 1;
+        let rr_ver = 1;
+
+        let query_model_version = Some(VersionChoice::Version(q_ver));
+        let ranker_model_version = Some(VersionChoice::Version(r_ver));
+        let reranker_model_version = Some(VersionChoice::Version(rr_ver));
 
         // Setup runs here
         let harness = TestHarness::new().await;
 
         let movie_tiers : FxHashMap<i32, i32> = load_from_file(&harness.movie_tiers_path)?;
 
-        let ranker_model_version_choice = Some(VersionChoice::Version(1));
-        let ranker_batch_size = harness.orchestrator.get_ranker_batch_size(ranker_model_version_choice)
+        let ranker_batch_size = harness.orchestrator.get_ranker_batch_size(ranker_model_version)
             .await.expect("error while reading ranker metadata");
 
         let common_user_ids : HashSet<i32> = get_intersection_of_user_ids_tier_2(&harness.train_uri, &harness.val_uri,
@@ -160,10 +166,6 @@ mod num_candidates_tests {
                 _ => "test",
             };
 
-            let query_model_version = Some(VersionChoice::Version(1));
-            let ranker_model_version = Some(VersionChoice::Version(1));
-            let reranker_model_version = Some(VersionChoice::Version(1));
-
             let (_movie_tier_vec_map, user_ids, timestamps) : (Vec<HashMap<i32, HashSet<i32>>>,Vec<i32>, Vec<i64> )
                 = get_user_datastructures(&[&ratings_file_path], &movie_tiers)?;
 
@@ -184,8 +186,7 @@ mod num_candidates_tests {
 
                 let tonic_request: Request<UsersRequest>  =
                     harness.orchestrator.get_users_request(chunk_users, chunk_timestamps,
-                    query_model_version.clone(), ranker_model_version.clone(),
-                    reranker_model_version.clone()).await?;
+                    Some(q_ver), Some(r_ver), Some(r_ver)).await?;
                 let mut users_request : UsersRequest = tonic_request.into_inner();
 
                 for  &k in &ks {

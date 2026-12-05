@@ -1,10 +1,11 @@
 use std::cmp::min;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
 use reranker_prompt::reranker_prompt_formatter::{FormattedBatch, RerankerPromptFormatter};
+use rustc_hash::FxHashSet;
 use tonic::{Request, Response, Status};
 use usearch::ffi::Matches;
 
@@ -14,7 +15,9 @@ use crate::model_client::{
     QueryModelClient, RankerModelClient, RerankerBundle, RerankerModelClient,
 };
 use crate::pb::recommender_service_server::RecommenderService;
-use crate::pb::{CandidatesResponse, RankedMovies, RankedMoviesAndRepr, RankerRequest, RerankRequest, RerankResponse, UsersRankOnlyRequest, UsersRequest};
+use crate::pb::{
+    CandidatesResponse, RankerRequest, RankerResponse, RerankerResponse, UsersRequest,
+};
 use crate::query_model_metadata::QueryModelMetadata;
 use crate::ranker_graph_builder::{build_enriched_padded_supergraph, JraphGraph};
 use crate::ranker_model_metadata::RankerModelMetadata;
@@ -26,6 +29,8 @@ use crate::util::{
     get_pos_and_top_k_neg_desc_diagnostic, get_top_k_desc_diagnostic, get_top_k_desc_scores,
 };
 
+const DEFAULT_RERANKER_BATCH_SIZE: usize = 2;
+
 // The number of local_devices attached to the ranker TFS (e.g., 2 for Kaggle T4x2 GPUs).
 // `max_history` and `num_candidates` are hyperparameters of the ranker model.
 #[derive(Debug)]
@@ -34,11 +39,11 @@ pub struct Orchestrator {
     ranker_model: RankerModelClient,
     reranker_model: RerankerModelClient,
 
-    searcher: ArcSwap<Searcher>,     // updatable
-    user_history: Arc<UserHistory>,  // can be made updatable in future
+    searcher: ArcSwap<Searcher>,    // updatable
+    user_history: Arc<UserHistory>, // can be made updatable in future
     user_db: UserDb,
-    #[allow(dead_code)]
     ranker_n_local_devices: usize,
+    reranker_batch_size: usize,
     persisted_index_path: PathBuf,
 }
 
@@ -62,21 +67,20 @@ impl Orchestrator {
         movie_db_path: impl AsRef<Path>,
         movie_tiers_path: impl AsRef<Path>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let query_client = QueryModelClient::new(query_uri, query_models_path).await;
+        let (query_client, ranker_client, reranker_client, user_history) = tokio::join!(
+            QueryModelClient::new(query_uri, query_models_path),
+            RankerModelClient::new(ranker_uri, ranker_models_path, ranker_serving_is_batched),
+            RerankerModelClient::new(
+                reranker_uri,
+                reranker_models_path,
+                movie_db_path,
+                movie_tiers_path,
+            ),
+            build_user_history(&ratings_uris, 2048),
+        );
 
-        let ranker_client =
-            RankerModelClient::new(ranker_uri, ranker_models_path, ranker_serving_is_batched).await;
-
-        let reranker_client = RerankerModelClient::new(
-            reranker_uri,
-            reranker_models_path,
-            movie_db_path,
-            movie_tiers_path,
-        )
-        .await;
-
-        // ANN retrieves `ranker_metadata.num_candidates`, which the ranker scores and trims to `top_k`
-        let ranker_ver = ranker_client.get_latest_model_version().await?;
+        // `RankerModelClient::new` already populated `model_latest_version` and cached its metadata.
+        let ranker_ver = ranker_client.model_latest_version.load(Ordering::Acquire);
         let ranker_metadata = ranker_client
             .get_or_fetch_metadata(Some(VersionChoice::Version(ranker_ver)))
             .await?;
@@ -87,39 +91,45 @@ impl Orchestrator {
             &persisted_index_path,
         )?;
 
-        let user_history: UserHistory = build_user_history(&ratings_uris, 2048).await;
-        let user_db: UserDb =
-            UserDb::new(user_db_path).expect("Failed to initialize UserDb from binary path");
+        let user_db = UserDb::new(user_db_path)?;
 
         Ok(Self {
             query_model: query_client,
             ranker_model: ranker_client,
             reranker_model: reranker_client,
-
             searcher: ArcSwap::from_pointee(initial_searcher),
             user_history: Arc::new(user_history),
             user_db,
             ranker_n_local_devices,
+            reranker_batch_size: DEFAULT_RERANKER_BATCH_SIZE,
             persisted_index_path: persisted_index_path.as_ref().to_path_buf(),
         })
+    }
+
+    pub fn with_reranker_batch_size(mut self, batch_size: usize) -> Self {
+        self.reranker_batch_size = batch_size.max(1);
+        self
+    }
+
+    pub fn set_reranker_batch_size(&mut self, batch_size: usize) {
+        self.reranker_batch_size = batch_size.max(1);
     }
 
     pub fn get_query_models_path(&self) -> &str {
         self.query_model.get_models_path()
     }
 
-    /// Queries TensorFlow Serving and Triton for the latest available Query, Ranker, and
-    /// Reranker model versions and atomically updates the cached version numbers.
+    /// Queries TensorFlow Serving and Triton/OVMS concurrently for the latest available Query,
+    /// Ranker, and Reranker model versions and atomically updates the cached version numbers.
     /// Returns `(latest_query_version, latest_ranker_version, latest_reranker_version)`.
     pub async fn update_latest_model_versions(
         &self,
     ) -> Result<(i64, i64, i64), Box<dyn std::error::Error + Send + Sync>> {
-        // TODO: consider invoking these concurrently with failover handling.
-        let query_ver = self.query_model.update_latest_model_version().await?;
-        let ranker_ver = self.ranker_model.update_latest_model_version().await?;
-        let reranker_ver = self.reranker_model.update_latest_model_version().await?;
-
-        Ok((query_ver, ranker_ver, reranker_ver))
+        tokio::try_join!(
+            self.query_model.update_latest_model_version(),
+            self.ranker_model.update_latest_model_version(),
+            self.reranker_model.update_latest_model_version(),
+        )
     }
 
     #[inline]
@@ -144,6 +154,42 @@ impl Orchestrator {
             .get_latest_model_version()
             .await
             .expect("Error getting latest reranker model version")
+    }
+
+    async fn resolve_ranker_version(&self, requested: Option<i64>) -> Result<i64, Status> {
+        match requested {
+            Some(v) => Ok(v),
+            None => {
+                let cached = self.ranker_model.model_latest_version.load(Ordering::Acquire);
+                if cached > 0 {
+                    Ok(cached)
+                } else {
+                    self.ranker_model
+                        .update_latest_model_version()
+                        .await
+                        .map_err(|e| Status::internal(format!("Failed to resolve ranker version: {e}")))
+                }
+            }
+        }
+    }
+
+    async fn resolve_reranker_version(&self, requested: Option<i64>) -> Result<i64, Status> {
+        match requested {
+            Some(v) => Ok(v),
+            None => {
+                let cached = self.reranker_model.model_latest_version.load(Ordering::Acquire);
+                if cached > 0 {
+                    Ok(cached)
+                } else {
+                    self.reranker_model
+                        .update_latest_model_version()
+                        .await
+                        .map_err(|e| {
+                            Status::internal(format!("Failed to resolve reranker version: {e}"))
+                        })
+                }
+            }
+        }
     }
 
     pub async fn get_or_fetch_query_metadata(
@@ -195,15 +241,15 @@ impl Orchestrator {
         &self,
         movie_embeddings_uri: &str,
         num_candidates: usize,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let uri_owned: String = movie_embeddings_uri.to_string();
-        let path = self.persisted_index_path.to_owned();
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let uri_owned = movie_embeddings_uri.to_string();
+        let path = self.persisted_index_path.clone();
         // CPU-bound: offload usearch index rebuild to tokio's blocking thread pool
         // so async gRPC workers are not starved.
         let new_searcher = tokio::task::spawn_blocking(move || {
             Searcher::new(uri_owned.as_str(), num_candidates, &path).map_err(|e| e.to_string())
         })
-        .await??;
+            .await??;
 
         // Atomic swap: requests starting after this line use the new index,
         // while in-flight requests finish safely on the previous Arc.
@@ -212,49 +258,29 @@ impl Orchestrator {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn get_users_request(
         &self,
         user_ids: &[i32],
         timestamps: &[i64],
-        query_model_version_choice: Option<VersionChoice>,
-        ranker_model_version_choice: Option<VersionChoice>,
-        reranker_model_version_choice: Option<VersionChoice>,
+        query_model_version: Option<i64>,
+        ranker_model_version: Option<i64>,
+        reranker_model_version: Option<i64>,
+        num_candidates: Option<u32>,
+        ranker_top_k: Option<u32>,
+        reranker_top_k: Option<u32>,
     ) -> Result<Request<UsersRequest>, Status> {
         let user_req_opt: Option<Request<UsersRequest>> = self.user_db.get_request(
             user_ids,
             timestamps,
-            query_model_version_choice,
-            ranker_model_version_choice,
-            reranker_model_version_choice,
+            query_model_version,
+            ranker_model_version,
+            reranker_model_version,
+            num_candidates,
+            ranker_top_k,
+            reranker_top_k,
         );
-        user_req_opt
-            .ok_or_else(|| Status::not_found("The requested user record could not be found"))
-    }
-
-    pub fn get_users_rank_only_request(
-        &self,
-        users_req: &UsersRequest,
-        candidate_ids: &[i32],
-        query_model_version_choice: Option<VersionChoice>,
-        ranker_model_version_choice: Option<VersionChoice>,
-    ) -> UsersRankOnlyRequest {
-        let ranker_version_num: Option<i64> = match ranker_model_version_choice {
-            Some(VersionChoice::Version(v)) => Some(v),
-            _ => None,
-        };
-        let query_version_num: Option<i64> = match query_model_version_choice {
-            Some(VersionChoice::Version(v)) => Some(v),
-            _ => None,
-        };
-
-        UsersRankOnlyRequest {
-            user_ids: users_req.user_ids.clone(),
-            timestamps: users_req.timestamps.clone(),
-            candidate_ids: candidate_ids.to_vec(),
-            query_model_version: query_version_num,
-            ranker_model_version: ranker_version_num,
-            reranker_model_version: None,
-        }
+        user_req_opt.ok_or_else(|| Status::not_found("The requested user record could not be found"))
     }
 
     pub async fn get_ranker_batch_size(
@@ -265,184 +291,6 @@ impl Orchestrator {
             .get_or_fetch_ranker_metadata(ranker_model_version_choice)
             .await?;
         Ok(ranker_metadata.batch_size)
-    }
-
-    pub async fn _make_ranker_request_single_batch(
-        &self,
-        user_ids: &[i32],
-        timestamps: &[i64],
-        user_embeddings: &[f32],
-        candidate_ids: &[i32],
-        ranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<RankedMovies, Status> {
-        let searcher = self.searcher.load();
-
-        self._make_ranker_request_single_batch_impl(
-            user_ids,
-            timestamps,
-            user_embeddings,
-            candidate_ids,
-            &searcher,
-            &self.user_history,
-            ranker_model_version_choice,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn _make_ranker_request_single_batch_impl(
-        &self,
-        user_ids: &[i32],
-        timestamps: &[i64],
-        user_embeddings: &[f32],
-        candidate_ids: &[i32],
-        searcher: &Searcher,
-        user_history: &UserHistory,
-        ranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<RankedMovies, Status> {
-        let n_users = user_ids.len();
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice.clone())
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        if n_users > ranker_metadata.batch_size {
-            return Err(Status::invalid_argument(format!(
-                "n_users {} must be <= batch_size {}",
-                n_users, ranker_metadata.batch_size
-            )));
-        }
-
-        let labels: Vec<i32> = vec![1; candidate_ids.len()];
-
-        let padded_super_graph_arrays: JraphGraph = build_enriched_padded_supergraph(
-            ranker_metadata.batch_size,
-            user_ids,
-            timestamps,
-            candidate_ids,
-            &labels,
-            user_history,
-            ranker_metadata.max_history,
-            searcher.get_embed_len(),
-            searcher.get_movies_embedding_catalog_ref(),
-            searcher.get_offset_to_id(),
-            user_embeddings,
-            self.ranker_n_local_devices,
-        );
-
-        let final_response = self
-            .ranker_model
-            .get_candidate_ranks(
-                padded_super_graph_arrays,
-                searcher.get_embed_len(),
-                ranker_model_version_choice,
-            )
-            .await;
-
-        match final_response {
-            Ok(mut ranks) => {
-                ranks.truncate(candidate_ids.len());
-
-                Ok(RankedMovies {
-                    user_ids: user_ids.to_vec(),
-                    movie_ids: candidate_ids.to_vec(),
-                    scores: ranks,
-                    k: ranker_metadata.num_candidates as u32,
-                })
-            }
-            Err(e) => Err(Status::internal(format!("ranking request failed: {}", e))),
-        }
-    }
-
-    /// Runs the Stage-2 GATv2 ranker diagnostic signature for up to `ranker_metadata.batch_size` users.
-    ///
-    /// Returned shapes (unsorted over all `num_candidates`):
-    /// - `scores`: `(n_users * num_candidates)`
-    /// - `user_reprs`: `(n_users * out_features)`
-    /// - `cand_reprs`: `(n_users * num_candidates * out_features)`
-    pub async fn _make_ranker_diagnostic_request_single_batch(
-        &self,
-        //ranker_request: RankerRequest
-        user_ids: &[i32],
-        timestamps: &[i64],
-        user_embeddings: &[f32],
-        candidate_ids: &[i32],
-        ranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<RankedMoviesAndRepr, Status> {
-        //let candidates_resp = ranker_request.candidates_resp;
-        //let n_users = candidates_resp.user_ids.len();
-        let n_users = user_ids.len();
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice.clone())
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        if n_users > ranker_metadata.batch_size {
-            return Err(Status::invalid_argument(format!(
-                "n_users {} must be <= batch_size {}",
-                n_users, ranker_metadata.batch_size
-            )));
-        }
-
-        let searcher = self.searcher.load();
-        let labels: Vec<i32> = vec![1; candidate_ids.len()];
-
-        let padded_super_graph_arrays: JraphGraph = build_enriched_padded_supergraph(
-            ranker_metadata.batch_size,
-            user_ids,
-            timestamps,
-            candidate_ids,
-            &labels,
-            &self.user_history,
-            ranker_metadata.max_history,
-            searcher.get_embed_len(),
-            searcher.get_movies_embedding_catalog_ref(),
-            searcher.get_offset_to_id(),
-            user_embeddings,
-            self.ranker_n_local_devices,
-        );
-
-        let final_response = self
-            .ranker_model
-            .get_candidate_diagnostics(
-                padded_super_graph_arrays,
-                searcher.get_embed_len(),
-                ranker_model_version_choice,
-            )
-            .await;
-
-        let num_candidates = ranker_metadata.num_candidates;
-        let out_features = ranker_metadata.out_features;
-
-        match final_response {
-            Ok((mut scores, mut user_reprs, mut cand_reprs)) => {
-                scores.truncate(n_users * num_candidates);
-                user_reprs.truncate(n_users * out_features);
-                cand_reprs.truncate(n_users * num_candidates * out_features);
-
-                Ok(RankedMoviesAndRepr {
-                    user_ids: user_ids.to_vec(),
-                    timestamps: timestamps.to_vec(),
-                    movie_ids: candidate_ids.to_vec(),
-                    scores,
-                    user_reprs,
-                    cand_reprs,
-                    k: num_candidates as u32,
-                })
-            }
-            Err(e) => Err(Status::internal(format!(
-                "ranking diagnostic request failed: {}",
-                e
-            ))),
-        }
     }
 
     pub fn _get_movies_embedding_catalog(&self) -> (Vec<f32>, usize) {
@@ -461,173 +309,149 @@ impl Orchestrator {
         self.searcher.load()
     }
 
-    async fn _predict_rank_single_batch(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
-        let user_reqs = req.into_inner();
-
-        let ann_res: CandidatesResponse = self
-            ._approx_nearest_neighbors(Request::new(user_reqs.clone()))
-            .await?
-            .into_inner();
-
-        let user_ids = ann_res.user_ids;
-        let user_embeddings = ann_res.user_embeddings;
-        let ann_movie_ids = ann_res.candidate_ids;
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
-
-        let mut ranked_movies = self
-            ._make_ranker_request_single_batch(
-                &user_ids,
-                &user_reqs.timestamps,
-                &user_embeddings,
-                &ann_movie_ids,
-                ranker_model_version_choice.clone(),
-            )
-            .await?;
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        let num_candidates = ranker_metadata.num_candidates;
-
-        let (top_movie_ids, top_scores) = get_top_k_desc_scores(
-            &mut ranked_movies.movie_ids,
-            &mut ranked_movies.scores,
-            num_candidates,
-            ranker_metadata.top_k,
-        );
-
-        Ok(Response::new(RankedMovies {
-            user_ids,
-            movie_ids: top_movie_ids,
-            scores: top_scores,
-            k: ranker_metadata.top_k as u32,
-        }))
-    }
-
-    /// Returns user/candidate representations and top-`k` movies sorted descending by Stage-2 score.
-    async fn _predict_rank_diagnostic(
+    /// Zero-copy single-batch Stage-2 GATv2 ranker diagnostic call for up to
+    /// `ranker_metadata.batch_size` users.
+    /// NOTE that ranker requires ranker_metadata.num_candidates per user.
+    ///
+    /// Returns unsorted `(scores, user_reprs, cand_reprs)`:
+    /// - `scores`: `(n_users * num_candidates)`
+    /// - `user_reprs`: `(n_users * ranker_metadata.out_features)`
+    /// - `cand_reprs`: `(n_users * num_candidates * ranker_metadata.out_features)`
+    #[allow(clippy::too_many_arguments)]
+    pub async fn _make_ranker_request_single_batch(
         &self,
-        req: Request<UsersRequest>,
-    ) -> Result<Response<RankedMoviesAndRepr>, Status> {
-        let user_reqs = req.into_inner();
-
-        let ann_res: CandidatesResponse = self
-            ._approx_nearest_neighbors(Request::new(user_reqs.clone()))
-            .await?
-            .into_inner();
-
-        let user_ids = ann_res.user_ids;
-        let user_embeddings = ann_res.user_embeddings;
-        let ann_movie_ids = ann_res.candidate_ids;
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
-
-        let mut ranked_movies_and_reprs = self
-            ._make_ranker_diagnostic_request_single_batch(
-                &user_ids,
-                &user_reqs.timestamps,
-                &user_embeddings,
-                &ann_movie_ids,
-                ranker_model_version_choice.clone(),
-            )
-            .await?;
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        let num_candidates = ranker_metadata.num_candidates;
-        let out_features = ranker_metadata.out_features;
+        user_ids: &[i32],
+        timestamps: &[i64],
+        user_embeddings: &[f32],
+        candidate_ids: &[i32],
+        labels: &[i32],
+        ranker_metadata: &RankerModelMetadata,
+        ranker_version_num: i64,
+        searcher: &Searcher,
+        user_history: &UserHistory,
+    ) -> Result<(Vec<f32>, Vec<f32>, Vec<f32>), Status> {
         let n_users = user_ids.len();
+        if n_users == 0 {
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
 
-        debug_assert_eq!(ranked_movies_and_reprs.movie_ids.len(), n_users * num_candidates);
-        debug_assert_eq!(ranked_movies_and_reprs.scores.len(), n_users * num_candidates);
-        debug_assert_eq!(
-            ranked_movies_and_reprs.cand_reprs.len(),
-            n_users * num_candidates * out_features
-        );
-        debug_assert_eq!(ranked_movies_and_reprs.user_reprs.len(), n_users * out_features);
+        if n_users > ranker_metadata.batch_size {
+            return Err(Status::invalid_argument(format!(
+                "n_users ({n_users}) must be <= ranker batch_size ({})",
+                ranker_metadata.batch_size
+            )));
+        }
 
-        let (top_movie_ids, top_scores, top_cand_repr) = get_top_k_desc_diagnostic(
-            n_users,
-            &mut ranked_movies_and_reprs.movie_ids,
-            &mut ranked_movies_and_reprs.scores,
-            &mut ranked_movies_and_reprs.cand_reprs,
-            num_candidates,
-            ranker_metadata.top_k,
-            out_features,
-        );
+        let num_candidates = ranker_metadata.num_candidates;
+        let embed_len = searcher.get_embed_len();
 
-        debug_assert_eq!(user_ids.len(), n_users);
-        debug_assert_eq!(top_movie_ids.len(), ranker_metadata.top_k * n_users);
-        debug_assert_eq!(top_scores.len(), ranker_metadata.top_k * n_users);
-        debug_assert_eq!(
-            top_cand_repr.len(),
-            ranker_metadata.top_k * n_users * out_features
-        );
-        debug_assert_eq!(ranked_movies_and_reprs.user_reprs.len(), n_users * out_features);
+        if timestamps.len() != n_users
+            || user_embeddings.len() != n_users * embed_len
+            || candidate_ids.len() != n_users * num_candidates
+            || labels.len() != n_users * num_candidates
+        {
+            return Err(Status::invalid_argument(format!(
+                "Ranker single-batch shape mismatch for n_users={n_users}, num_candidates={num_candidates}, embed_len={embed_len}"
+            )));
+        }
 
-        Ok(Response::new(RankedMoviesAndRepr {
+        let padded_super_graph_arrays: JraphGraph = build_enriched_padded_supergraph(
+            ranker_metadata.batch_size,
             user_ids,
-            timestamps: user_reqs.timestamps,
-            movie_ids: top_movie_ids,
-            scores: top_scores,
-            user_reprs: ranked_movies_and_reprs.user_reprs,
-            cand_reprs: top_cand_repr,
-            k: ranker_metadata.top_k as u32,
-        }))
+            timestamps,
+            candidate_ids,
+            labels,
+            user_history,
+            ranker_metadata.max_history,
+            embed_len,
+            searcher.get_movies_embedding_catalog_ref(),
+            searcher.get_offset_to_id(),
+            user_embeddings,
+            self.ranker_n_local_devices,
+        );
+
+        let (mut scores, mut user_reprs, mut cand_reprs) = self
+            .ranker_model
+            .get_candidate_diagnostics(
+                padded_super_graph_arrays,
+                embed_len,
+                Some(VersionChoice::Version(ranker_version_num)),
+            )
+            .await
+            .map_err(|e| Status::internal(format!("ranking diagnostic request failed: {e}")))?;
+
+        let out_features = ranker_metadata.out_features;
+        scores.truncate(n_users * num_candidates);
+        user_reprs.truncate(n_users * out_features);
+        cand_reprs.truncate(n_users * num_candidates * out_features);
+
+        Ok((scores, user_reprs, cand_reprs))
     }
 
-    /// Generates hard-negative candidate lists for each user, scores them with the Stage-2 ranker,
-    /// and retains the positive (slot 0) plus the top `top_k - 1` hardest negatives for building
-    /// reranker training Parquets.
-    pub async fn _negatives_diagnostic(
+    /// Returns Stage-2 GATv2 user/candidate representations and top-`k` movies sorted descending
+    /// by Stage-2 score.
+    pub async fn _predict_rank(
         &self,
-        req: Request<UsersRequest>,
-        query_movie_ids: &[i32],
-        hard_negative_sampling: &HardNegativeSamplingTransform,
-        seed: u64,
-    ) -> Result<Response<RankedMoviesAndRepr>, Status> {
-        let user_reqs = req.into_inner();
+        user_reqs: &UsersRequest,
+    ) -> Result<Response<RankerResponse>, Status> {
         let n_users = user_reqs.user_ids.len();
-
-        if query_movie_ids.len() != n_users {
+        if n_users == 0 {
+            return Ok(Response::new(RankerResponse {
+                movie_ids: Vec::new(),
+                scores: Vec::new(),
+                user_reprs: Vec::new(),
+                cand_reprs: Vec::new(),
+            }));
+        }
+        if user_reqs.timestamps.len() != n_users {
             return Err(Status::invalid_argument(
-                "query_movie_ids.len() must match the number of queries in req",
+                "user_reqs.timestamps length must match user_reqs.user_ids length",
             ));
         }
 
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
+        let ranker_version_num = self
+            .resolve_ranker_version(user_reqs.ranker_model_version)
+            .await?;
         let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice.clone())
+            .get_or_fetch_ranker_metadata(Some(VersionChoice::Version(ranker_version_num)))
             .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
+            .map_err(|e| Status::internal(format!("Failed to fetch ranker metadata: {e}")))?;
+
+        let num_candidates = user_reqs.k
+            .map(|v| v as usize)
+            .unwrap_or(ranker_metadata.num_candidates);
+        if num_candidates != ranker_metadata.num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "The ranker model strictly requires k=({}) but users request has k ({}).",
+                ranker_metadata.num_candidates, num_candidates
+            )));
+        }
+
+        let ranker_top_k = user_reqs
+            .ranker_top_k
+            .map(|v| v as usize)
+            .unwrap_or(ranker_metadata.top_k);
+        if ranker_top_k == 0 || ranker_top_k > num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "ranker_top_k ({ranker_top_k}) must be in 1..={num_candidates}"
+            )));
+        }
+
+        let candidates_resp: CandidatesResponse = self
+            ._approx_nearest_neighbors(user_reqs)
+            .await?
+            .into_inner();
+
+        debug_assert_eq!(candidates_resp.user_ids.len(), n_users);
+        debug_assert_eq!(candidates_resp.candidate_ids.len(), n_users * num_candidates);
+
         let ranker_batch_size = ranker_metadata.batch_size;
-        let num_candidates = ranker_metadata.num_candidates;
         let out_features = ranker_metadata.out_features;
-        let ranker_top_k = ranker_metadata.top_k;
+        let embed_len = ranker_metadata.embed_len;
+        let searcher = self.searcher.load();
+        let labels = vec![1i32; ranker_batch_size.min(n_users) * num_candidates];
 
-        debug_assert_eq!(num_candidates, hard_negative_sampling.num_candidates());
-
-        let mut final_user_ids: Vec<i32> = Vec::with_capacity(n_users);
-        let mut final_timestamps: Vec<i64> = Vec::with_capacity(n_users);
-        let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
+        let mut final_movie_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
         let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * ranker_top_k);
         let mut final_user_reprs: Vec<f32> = Vec::with_capacity(n_users * out_features);
         let mut final_cand_reprs: Vec<f32> =
@@ -637,59 +461,166 @@ impl Orchestrator {
             let end = (start + ranker_batch_size).min(n_users);
             let n_users_i = end - start;
 
-            let req_i = Request::new(UsersRequest {
-                user_ids: user_reqs.user_ids[start..end].to_vec(),
-                genders: user_reqs.genders[start..end].to_vec(),
-                occupations: user_reqs.occupations[start..end].to_vec(),
-                ages: user_reqs.ages[start..end].to_vec(),
-                timestamps: user_reqs.timestamps[start..end].to_vec(),
-                n_users: n_users_i as u32,
-                k: None,
-                query_model_version: user_reqs.query_model_version,
-                ranker_model_version: user_reqs.ranker_model_version,
-                reranker_model_version: user_reqs.reranker_model_version,
-            });
+            let chunk_user_ids = &candidates_resp.user_ids[start..end];
+            let chunk_timestamps = &user_reqs.timestamps[start..end];
+            let chunk_user_emb =
+                &candidates_resp.user_embeddings[start * embed_len..end * embed_len];
+            let chunk_candidate_ids =
+                &candidates_resp.candidate_ids[start * num_candidates..end * num_candidates];
+            let chunk_labels = &labels[..n_users_i * num_candidates];
 
-            let chunk_movies = &query_movie_ids[start..end];
-
-            let candidates_resp = self
-                ._hard_negative_candidates(req_i, chunk_movies, hard_negative_sampling, seed)
-                .await?
-                .into_inner();
-
-            let ranked_movies_and_reprs = self
-                ._make_ranker_diagnostic_request_single_batch(
-                    &user_reqs.user_ids[start..end],
-                    &user_reqs.timestamps[start..end],
-                    &candidates_resp.user_embeddings,
-                    &candidates_resp.candidate_ids,
-                    ranker_model_version_choice.clone(),
+            let (raw_scores, batch_user_reprs, raw_cand_reprs) = self
+                ._make_ranker_request_single_batch(
+                    chunk_user_ids,
+                    chunk_timestamps,
+                    chunk_user_emb,
+                    chunk_candidate_ids,
+                    chunk_labels,
+                    &ranker_metadata,
+                    ranker_version_num,
+                    &searcher,
+                    &self.user_history,
                 )
                 .await?;
 
-            debug_assert_eq!(
-                ranked_movies_and_reprs.movie_ids.len(),
-                n_users_i * num_candidates
+            // Sort and trim Stage-2 candidates from `num_candidates` (e.g. 100) -> `ranker_top_k` (e.g. 20)
+            let (top_movie_ids, top_scores, top_cand_repr) = get_top_k_desc_diagnostic(
+                n_users_i,
+                chunk_candidate_ids,
+                &raw_scores,
+                &raw_cand_reprs,
+                num_candidates,
+                ranker_top_k,
+                out_features,
             );
-            debug_assert_eq!(
-                ranked_movies_and_reprs.scores.len(),
-                n_users_i * num_candidates
-            );
-            debug_assert_eq!(
-                ranked_movies_and_reprs.cand_reprs.len(),
-                n_users_i * num_candidates * out_features
-            );
-            debug_assert_eq!(
-                ranked_movies_and_reprs.user_reprs.len(),
-                n_users_i * out_features
-            );
+
+            debug_assert_eq!(top_movie_ids.len(), n_users_i * ranker_top_k);
+            debug_assert_eq!(top_scores.len(), n_users_i * ranker_top_k);
+            debug_assert_eq!(top_cand_repr.len(), n_users_i * ranker_top_k * out_features);
+            debug_assert_eq!(batch_user_reprs.len(), n_users_i * out_features);
+
+            final_movie_ids.extend_from_slice(&top_movie_ids);
+            final_scores.extend_from_slice(&top_scores);
+            final_user_reprs.extend_from_slice(&batch_user_reprs);
+            final_cand_reprs.extend_from_slice(&top_cand_repr);
+        }
+
+        Ok(Response::new(RankerResponse {
+            movie_ids: final_movie_ids,
+            scores: final_scores,
+            user_reprs: final_user_reprs,
+            cand_reprs: final_cand_reprs,
+        }))
+    }
+
+    /// Generates hard-negative candidate lists for each user, scores them with the Stage-2 ranker,
+    /// and retains the positive (slot 0) plus the top `ranker_top_k - 1` hardest negatives for
+    /// building reranker training Parquets.
+    pub async fn _negatives_diagnostic(
+        &self,
+        user_reqs: &UsersRequest,
+        query_movie_ids: &[i32],
+        hard_negative_sampling: &HardNegativeSamplingTransform,
+        seed: u64,
+    ) -> Result<Response<RankerResponse>, Status> {
+        let n_users = user_reqs.user_ids.len();
+        if n_users == 0 {
+            return Ok(Response::new(RankerResponse {
+                movie_ids: Vec::new(),
+                scores: Vec::new(),
+                user_reprs: Vec::new(),
+                cand_reprs: Vec::new(),
+            }));
+        }
+
+        if query_movie_ids.len() != n_users || user_reqs.timestamps.len() != n_users {
+            return Err(Status::invalid_argument(
+                "query_movie_ids and timestamps lengths must match user_reqs.user_ids length",
+            ));
+        }
+
+        let ranker_version_num = self
+            .resolve_ranker_version(user_reqs.ranker_model_version)
+            .await?;
+        let ranker_metadata = self
+            .get_or_fetch_ranker_metadata(Some(VersionChoice::Version(ranker_version_num)))
+            .await
+            .map_err(|e| Status::internal(format!("Failed to fetch ranker metadata: {e}")))?;
+
+        let num_candidates = user_reqs
+            .k
+            .map(|v| v as usize)
+            .unwrap_or(ranker_metadata.num_candidates);
+        if num_candidates != ranker_metadata.num_candidates
+            || num_candidates != hard_negative_sampling.num_candidates()
+        {
+            return Err(Status::invalid_argument(format!(
+                "Candidate count mismatch: req={num_candidates}, ranker={}, sampler={}",
+                ranker_metadata.num_candidates,
+                hard_negative_sampling.num_candidates()
+            )));
+        }
+
+        let ranker_top_k = user_reqs
+            .ranker_top_k
+            .map(|v| v as usize)
+            .unwrap_or(ranker_metadata.top_k);
+        if ranker_top_k == 0 || ranker_top_k > num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "ranker_top_k ({ranker_top_k}) must be in 1..={num_candidates}"
+            )));
+        }
+
+        // Single batched QueryModel RPC + hard-negative sampling for all users
+        let candidates_resp = self
+            ._hard_negative_candidates(user_reqs, query_movie_ids, hard_negative_sampling, seed)
+            .await?
+            .into_inner();
+
+        let ranker_batch_size = ranker_metadata.batch_size;
+        let out_features = ranker_metadata.out_features;
+        let embed_len = ranker_metadata.embed_len;
+        let searcher = self.searcher.load();
+        let labels = vec![1i32; ranker_batch_size.min(n_users) * num_candidates];
+
+        let mut final_movie_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
+        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * ranker_top_k);
+        let mut final_user_reprs: Vec<f32> = Vec::with_capacity(n_users * out_features);
+        let mut final_cand_reprs: Vec<f32> =
+            Vec::with_capacity(n_users * ranker_top_k * out_features);
+
+        for start in (0..n_users).step_by(ranker_batch_size) {
+            let end = (start + ranker_batch_size).min(n_users);
+            let n_users_i = end - start;
+
+            let chunk_user_ids = &candidates_resp.user_ids[start..end];
+            let chunk_timestamps = &user_reqs.timestamps[start..end];
+            let chunk_user_emb =
+                &candidates_resp.user_embeddings[start * embed_len..end * embed_len];
+            let chunk_candidate_ids =
+                &candidates_resp.candidate_ids[start * num_candidates..end * num_candidates];
+            let chunk_labels = &labels[..n_users_i * num_candidates];
+
+            let (raw_scores, batch_user_reprs, raw_cand_reprs) = self
+                ._make_ranker_request_single_batch(
+                    chunk_user_ids,
+                    chunk_timestamps,
+                    chunk_user_emb,
+                    chunk_candidate_ids,
+                    chunk_labels,
+                    &ranker_metadata,
+                    ranker_version_num,
+                    &searcher,
+                    &self.user_history,
+                )
+                .await?;
 
             // Keep slot 0 (positive) plus the top `ranker_top_k - 1` highest-scoring hard negatives.
             let (top_movie_ids, top_scores, top_cand_repr) = get_pos_and_top_k_neg_desc_diagnostic(
                 n_users_i,
-                &ranked_movies_and_reprs.movie_ids,
-                &ranked_movies_and_reprs.scores,
-                &ranked_movies_and_reprs.cand_reprs,
+                chunk_candidate_ids,
+                &raw_scores,
+                &raw_cand_reprs,
                 num_candidates,
                 ranker_top_k,
                 out_features,
@@ -699,22 +630,17 @@ impl Orchestrator {
             debug_assert_eq!(top_scores.len(), ranker_top_k * n_users_i);
             debug_assert_eq!(top_cand_repr.len(), ranker_top_k * n_users_i * out_features);
 
-            final_user_ids.extend_from_slice(&ranked_movies_and_reprs.user_ids);
-            final_timestamps.extend_from_slice(&user_reqs.timestamps[start..end]);
-            final_candidate_ids.extend_from_slice(&top_movie_ids);
+            final_movie_ids.extend_from_slice(&top_movie_ids);
             final_scores.extend_from_slice(&top_scores);
-            final_user_reprs.extend_from_slice(&ranked_movies_and_reprs.user_reprs);
+            final_user_reprs.extend_from_slice(&batch_user_reprs);
             final_cand_reprs.extend_from_slice(&top_cand_repr);
         }
 
-        Ok(Response::new(RankedMoviesAndRepr {
-            user_ids: final_user_ids,
-            movie_ids: final_candidate_ids,
-            timestamps: final_timestamps,
+        Ok(Response::new(RankerResponse {
+            movie_ids: final_movie_ids,
             scores: final_scores,
             user_reprs: final_user_reprs,
             cand_reprs: final_cand_reprs,
-            k: ranker_top_k as u32,
         }))
     }
 
@@ -722,17 +648,23 @@ impl Orchestrator {
     /// hard-negative candidates along with query embeddings.
     pub async fn _hard_negative_candidates(
         &self,
-        req: Request<UsersRequest>,
+        user_reqs: &UsersRequest,
         query_movie_ids: &[i32],
         hard_negative_sampling: &HardNegativeSamplingTransform,
         seed: u64,
     ) -> Result<Response<CandidatesResponse>, Status> {
-        let user_reqs = req.into_inner();
         let n_users = user_reqs.user_ids.len();
+        if n_users == 0 {
+            return Ok(Response::new(CandidatesResponse {
+                user_ids: Vec::new(),
+                user_embeddings: Vec::new(),
+                candidate_ids: Vec::new(),
+            }));
+        }
 
-        if query_movie_ids.len() != n_users {
+        if query_movie_ids.len() != n_users || user_reqs.timestamps.len() != n_users {
             return Err(Status::invalid_argument(
-                "query_movie_ids.len() must match the number of queries in req",
+                "query_movie_ids and timestamps lengths must match user_reqs.user_ids length",
             ));
         }
 
@@ -741,79 +673,60 @@ impl Orchestrator {
         let ranker_metadata = self
             .get_or_fetch_ranker_metadata(ranker_model_version_choice)
             .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-        let ranker_batch_size = ranker_metadata.batch_size;
-        let num_candidates = ranker_metadata.num_candidates;
-        let user_embed_len = ranker_metadata.embed_len;
+            .map_err(|e| Status::internal(format!("Failed to fetch ranker metadata: {e}")))?;
 
-        debug_assert_eq!(num_candidates, hard_negative_sampling.num_candidates());
+        let num_candidates = user_reqs
+            .k
+            .map(|v| v as usize)
+            .unwrap_or(ranker_metadata.num_candidates);
+
+        if num_candidates != hard_negative_sampling.num_candidates() {
+            return Err(Status::invalid_argument(format!(
+                "num_candidates ({num_candidates}) must match hard_negative_sampling.num_candidates() ({})",
+                hard_negative_sampling.num_candidates()
+            )));
+        }
 
         let query_model_version_choice: Option<VersionChoice> =
             user_reqs.query_model_version.map(VersionChoice::Version);
+        let mut query_req = user_reqs.clone();
+        query_req.n_users = n_users as u32;
+
         let user_embeddings: Vec<f32> = self
             .query_model
-            .get_users_embeddings(user_reqs.clone(), query_model_version_choice)
+            .get_users_embeddings(query_req, query_model_version_choice)
             .await
-            .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
+            .map_err(|e| Status::internal(format!("user embedding: {e}")))?;
 
-        let mut final_user_ids: Vec<i32> = Vec::with_capacity(n_users);
+        let sampled_candidates = hard_negative_sampling
+            .sample_candidates_with_pos(
+                &user_reqs.user_ids,
+                query_movie_ids,
+                &user_reqs.timestamps,
+                seed,
+                false,
+            )
+            .map_err(|e| Status::internal(format!("Error creating hard negative samples: {e}")))?;
+
+        debug_assert_eq!(sampled_candidates.candidate_ids.len(), n_users);
+        debug_assert_eq!(sampled_candidates.candidate_ids[0].len(), num_candidates);
+
         let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * num_candidates);
-        let mut final_user_embeddings: Vec<f32> = Vec::with_capacity(n_users * user_embed_len);
-
-        for start in (0..n_users).step_by(ranker_batch_size) {
-            let end = (start + ranker_batch_size).min(n_users);
-            let n_users_i = end - start;
-
-            let chunk_users = &user_reqs.user_ids[start..end];
-            let chunk_timestamps = &user_reqs.timestamps[start..end];
-            let chunk_movies = &query_movie_ids[start..end];
-            let chunk_embeddings = &user_embeddings[start * user_embed_len..end * user_embed_len];
-
-            let sampled_candidates = hard_negative_sampling
-                .sample_candidates_with_pos(
-                    chunk_users,
-                    chunk_movies,
-                    chunk_timestamps,
-                    seed,
-                    false,
-                )
-                .map_err(|e| {
-                    Status::internal(format!("Error creating hard negative samples: {e}"))
-                })?;
-
-            debug_assert_eq!(sampled_candidates.candidate_ids.len(), n_users_i);
-            debug_assert_eq!(
-                sampled_candidates.candidate_ids[0].len(),
-                hard_negative_sampling.num_candidates()
-            );
-
-            // Positive stays at position 0 followed by hard negatives; downstream reranker shuffles.
-            let candidate_ids: Vec<i32> = sampled_candidates
-                .candidate_ids
-                .iter()
-                .flatten()
-                .copied()
-                .collect();
-
-            final_user_ids.extend_from_slice(chunk_users);
-            final_candidate_ids.extend_from_slice(&candidate_ids);
-            final_user_embeddings.extend_from_slice(chunk_embeddings);
+        for row in &sampled_candidates.candidate_ids {
+            final_candidate_ids.extend_from_slice(row);
         }
 
         Ok(Response::new(CandidatesResponse {
-            user_ids: final_user_ids,
+            user_ids: user_reqs.user_ids.clone(),
             candidate_ids: final_candidate_ids,
-            user_embeddings: final_user_embeddings,
+            user_embeddings,
         }))
     }
 
     /// Returns candidate movie IDs and user embeddings from Stage-1 ANN retrieval.
     pub async fn _approx_nearest_neighbors(
         &self,
-        req: Request<UsersRequest>,
+        req: &UsersRequest,
     ) -> Result<Response<CandidatesResponse>, Status> {
         let searcher = self.searcher.load();
         self._approx_nearest_neighbors_impl(req, None, &self.user_history, &searcher)
@@ -830,87 +743,25 @@ impl Orchestrator {
         searcher: &Searcher,
         num_candidates: usize,
     ) -> Result<Response<Vec<i32>>, Status> {
-        if user_ids.is_empty() {
-            return Ok(Response::new(Vec::new()));
-        }
-
-        let n_hists: Vec<usize> =
-            user_history.get_history_count_before_timestamp(user_ids, timestamps);
-        let max_n_hist: usize = n_hists.iter().copied().max().unwrap_or(0);
-
-        let history: Vec<i32> = if max_n_hist > 0 {
-            user_history
-                .get_history_before_timestamp(user_ids, timestamps, max_n_hist, true)
-                .0
-        } else {
-            Vec::new()
-        };
-
-        let mut final_candidates: Vec<i32> = Vec::with_capacity(user_ids.len() * num_candidates);
-        let n_srch = min(num_candidates + max_n_hist, searcher.get_num_catalog_movies());
-
-        let nearest: Vec<Matches> = searcher
-            .search(user_embeddings, Some(n_srch))
-            .map_err(|e| Status::internal(format!("Vector search failed: {}", e)))?;
-
-        let offset_to_id: i32 = searcher.get_offset_to_id() as i32;
-        let pad_value = user_history.pad_value;
-
-        for (i, match_row) in nearest.iter().enumerate() {
-            let raw_candidate_ids: Vec<i32> = match_row
-                .keys
-                .iter()
-                .map(|x| *x as i32 + offset_to_id)
-                .collect();
-
-            let hist_slice: &[i32] = if max_n_hist > 0 {
-                let hist_start = i * max_n_hist;
-                &history[hist_start..hist_start + max_n_hist]
-            } else {
-                &[]
-            };
-
-            let watched_set: HashSet<i32> = hist_slice
-                .iter()
-                .copied()
-                .filter(|&id| id != pad_value)
-                .collect();
-
-            let mut unwatched: Vec<i32> = raw_candidate_ids
-                .iter()
-                .copied()
-                .filter(|id| !watched_set.contains(id))
-                .collect();
-
-            // Backfill with raw ANN hits (excluding already-selected items) if filtering left < num_candidates
-            if unwatched.len() < num_candidates {
-                let mut seen: HashSet<i32> = unwatched.iter().copied().collect();
-                for &id in &raw_candidate_ids {
-                    if unwatched.len() >= num_candidates {
-                        break;
-                    }
-                    if seen.insert(id) {
-                        unwatched.push(id);
-                    }
-                }
-            }
-
-            unwatched.truncate(num_candidates);
-            final_candidates.extend_from_slice(&unwatched);
-        }
-
-        Ok(Response::new(final_candidates))
+        let candidates = search_unwatched_candidates(
+            user_ids,
+            timestamps,
+            user_embeddings,
+            user_history,
+            searcher,
+            num_candidates,
+        )?;
+        Ok(Response::new(candidates))
     }
 
     /// Test/analysis helper allowing custom `UserHistory`, `Searcher`, and optional cold-start `_original_user_ids`.
     pub async fn _approx_nearest_neighbors_impl(
         &self,
-        req: Request<UsersRequest>,
+        users_req: &UsersRequest,
         _original_user_ids: Option<&[i32]>,
         user_history: &UserHistory,
         searcher: &Searcher,
     ) -> Result<Response<CandidatesResponse>, Status> {
-        let users_req = req.into_inner();
         let n_users = users_req.user_ids.len();
         if n_users == 0 {
             return Ok(Response::new(CandidatesResponse {
@@ -919,25 +770,18 @@ impl Orchestrator {
                 candidate_ids: Vec::new(),
             }));
         }
-
-        let query_model_version_choice: Option<VersionChoice> =
-            users_req.query_model_version.map(VersionChoice::Version);
-        let ranker_model_version_choice: Option<VersionChoice> =
-            users_req.ranker_model_version.map(VersionChoice::Version);
-
-        let user_embeddings: Vec<f32> = self
-            .query_model
-            .get_users_embeddings(users_req.clone(), query_model_version_choice)
-            .await
-            .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
+        if users_req.timestamps.len() != n_users {
+            return Err(Status::invalid_argument(
+                "users_req.timestamps length must match users_req.user_ids length",
+            ));
+        }
 
         let user_ids0: &[i32] = match _original_user_ids {
             Some(slice) => {
                 if slice.len() != n_users {
                     return Err(Status::invalid_argument(format!(
-                        "_original_user_ids length ({}) must match users_req.user_ids length ({})",
-                        slice.len(),
-                        n_users
+                        "_original_user_ids length ({}) must match users_req.user_ids length ({n_users})",
+                        slice.len()
                     )));
                 }
                 slice
@@ -945,83 +789,42 @@ impl Orchestrator {
             None => &users_req.user_ids,
         };
 
-        let n_hists: Vec<usize> =
-            user_history.get_history_count_before_timestamp(user_ids0, &users_req.timestamps);
+        let query_model_version_choice: Option<VersionChoice> =
+            users_req.query_model_version.map(VersionChoice::Version);
+        let ranker_model_version_choice: Option<VersionChoice> =
+            users_req.ranker_model_version.map(VersionChoice::Version);
 
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
+        let mut query_req = users_req.clone();
+        query_req.n_users = n_users as u32;
 
-        // `UsersRequest.k` overrides ANN retrieval size; default is `ranker_metadata.num_candidates`.
-        let k: usize = users_req
-            .k
-            .map(|val| val as usize)
-            .unwrap_or(ranker_metadata.num_candidates);
-
-        let max_n_hist: usize = n_hists.iter().copied().max().unwrap_or(0);
-        let history: Vec<i32> = if max_n_hist > 0 {
-            user_history
-                .get_history_before_timestamp(user_ids0, &users_req.timestamps, max_n_hist, true)
-                .0
-        } else {
-            Vec::new()
+        // Fetch user embeddings and (only if `users_req.k` is None) ranker metadata concurrently
+        let (user_embeddings, k) = match users_req.k {
+            Some(k_val) => {
+                let embs = self
+                    .query_model
+                    .get_users_embeddings(query_req, query_model_version_choice)
+                    .await
+                    .map_err(|e| Status::internal(format!("user embedding: {e}")))?;
+                (embs, k_val as usize)
+            }
+            None => {
+                let (embs, ranker_metadata) = tokio::try_join!(
+                    self.query_model.get_users_embeddings(query_req, query_model_version_choice),
+                    self.get_or_fetch_ranker_metadata(ranker_model_version_choice),
+                )
+                    .map_err(|e| Status::internal(format!("Stage-1 ANN setup failed: {e}")))?;
+                (embs, ranker_metadata.num_candidates)
+            }
         };
 
-        let mut final_candidates: Vec<i32> = Vec::with_capacity(n_users * k);
-        let n_srch = min(k + max_n_hist, searcher.get_num_catalog_movies());
-
-        let nearest: Vec<Matches> = searcher
-            .search(&user_embeddings, Some(n_srch))
-            .map_err(|e| Status::internal(format!("Vector search failed: {}", e)))?;
-
-        let offset_to_id: i32 = searcher.get_offset_to_id() as i32;
-        let pad_value = user_history.pad_value;
-
-        for (i, match_row) in nearest.iter().enumerate() {
-            let raw_candidate_ids: Vec<i32> = match_row
-                .keys
-                .iter()
-                .map(|x| *x as i32 + offset_to_id)
-                .collect();
-
-            let hist_slice: &[i32] = if max_n_hist > 0 {
-                let hist_start = i * max_n_hist;
-                &history[hist_start..hist_start + max_n_hist]
-            } else {
-                &[]
-            };
-
-            let watched_set: HashSet<i32> = hist_slice
-                .iter()
-                .copied()
-                .filter(|&id| id != pad_value)
-                .collect();
-
-            let mut unwatched: Vec<i32> = raw_candidate_ids
-                .iter()
-                .copied()
-                .filter(|id| !watched_set.contains(id))
-                .collect();
-
-            if unwatched.len() < k {
-                let mut seen: HashSet<i32> = unwatched.iter().copied().collect();
-                for &id in &raw_candidate_ids {
-                    if unwatched.len() >= k {
-                        break;
-                    }
-                    if seen.insert(id) {
-                        unwatched.push(id);
-                    }
-                }
-            }
-
-            unwatched.truncate(k);
-            final_candidates.extend_from_slice(&unwatched);
-        }
+        let final_candidates = search_unwatched_candidates(
+            user_ids0,
+            &users_req.timestamps,
+            &user_embeddings,
+            user_history,
+            searcher,
+            k,
+        )?;
 
         Ok(Response::new(CandidatesResponse {
             user_ids: user_ids0.to_vec(),
@@ -1030,176 +833,530 @@ impl Orchestrator {
         }))
     }
 
-    /// Formats Stage-2 ranked slates into LLM prompts (skipping users without watch history),
-    /// runs Stage-3 reranking in micro-batches, and merges reranked (`indicator = 1`) and
-    /// cold-start Stage-2 fallback (`indicator = 0`) top-`eval_top_k` results in original user order.
-    pub async fn _make_reranker_request(
+    /// Zero-copy single micro-batch Stage-3 Qwen2.5 reranker call, appending results directly
+    /// into caller-owned output vectors.
+    ///
+    /// Expects Stage-2 candidates and scores to already be sorted descending per user.
+    /// Users with empty watch history bypass Triton/OVMS and fall back to Stage-2 ordering
+    /// with `reranked_indicator = 0`.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_reranker_single_batch(
         &self,
-        ranked: RankedMoviesAndRepr,
-        reranker_model_version_choice: Option<VersionChoice>,
-    ) -> Result<Response<RerankResponse>, Status> {
-        let n_users = ranked.user_ids.len();
+        user_ids: &[i32],
+        timestamps: &[i64],
+        candidate_ids: &[i32],
+        candidate_scores: &[f32],
+        user_reprs: &[f32],
+        cand_reprs: &[f32],
+        num_candidates: usize,
+        top_k: usize,
+        reranker_version_num: i64,
+        reranker_bundle: &RerankerBundle,
+        out_movie_ids: &mut Vec<i32>,
+        out_scores: &mut Vec<f32>,
+        out_indicators: &mut Vec<i32>,
+    ) -> Result<(), Status> {
+        let n_users = user_ids.len();
         if n_users == 0 {
-            return Ok(Response::new(RerankResponse {
+            return Ok(());
+        }
+
+        let reranker_metadata = &reranker_bundle.metadata;
+        let prompt_formatter = &reranker_bundle.prompt_formatter;
+        let ranker_emb_dim = reranker_metadata.ranker_emb_dim;
+
+        if num_candidates != reranker_metadata.num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "Reranker expects {} candidates per user, got {num_candidates}",
+                reranker_metadata.num_candidates
+            )));
+        }
+        if top_k == 0 || top_k > num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "reranker top_k ({top_k}) must be in 1..={num_candidates}"
+            )));
+        }
+        if timestamps.len() != n_users
+            || candidate_ids.len() != n_users * num_candidates
+            || candidate_scores.len() != n_users * num_candidates
+            || user_reprs.len() != n_users * ranker_emb_dim
+            || cand_reprs.len() != n_users * num_candidates * ranker_emb_dim
+        {
+            return Err(Status::invalid_argument(format!(
+                "Reranker single-batch shape mismatch for n_users={n_users}, num_candidates={num_candidates}, emb_dim={ranker_emb_dim}"
+            )));
+        }
+
+        let (hist_movie_ids, hist_ratings, hist_timestamps) =
+            self.user_history.get_all_history_before_timestamp(
+                user_ids,
+                timestamps,
+                reranker_metadata.max_prompt_history,
+                true,
+            );
+
+        // `format_batch_from_padded_i32` requires `movie_ids.len() == n_users`.
+        // Dummy pad values are unused when `training = false, preserve_positive = false`.
+        let pad_movie_ids = vec![self.user_history.pad_value; n_users];
+
+        // Skips cold-start queries that have no real watch history prior to `timestamp`.
+        let formatted_batch: FormattedBatch = prompt_formatter.format_batch_from_padded_i32(
+            user_ids,
+            &pad_movie_ids,
+            timestamps,
+            &hist_movie_ids,
+            &hist_ratings,
+            &hist_timestamps,
+            reranker_metadata.max_prompt_history,
+            self.user_history.pad_value,
+            candidate_ids,
+            candidate_scores,
+            user_reprs,
+            cand_reprs,
+            &[],
+            0,
+            false,
+            false,
+        );
+
+        let kept_len = formatted_batch.kept_indices.len();
+
+        // Fast path: every user in this micro-batch is cold-start; skip Triton/OVMS call.
+        if kept_len == 0 {
+            for local_u in 0..n_users {
+                let s2_base = local_u * num_candidates;
+                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + top_k]);
+                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + top_k]);
+                out_indicators.push(0);
+            }
+            return Ok(());
+        }
+
+        let eff_k = formatted_batch.effective_top_k;
+        debug_assert_eq!(eff_k, reranker_metadata.num_candidates);
+
+        // Tokenize kept prompts (LEFT-padded and RIGHT-truncated by `load_reranker_tokenizer`).
+        let prompt_slices: Vec<&str> = formatted_batch.prompts.iter().map(String::as_str).collect();
+        let encodings = reranker_bundle
+            .tokenizer
+            .encode_batch(prompt_slices, false)
+            .map_err(|e| Status::internal(format!("Reranker tokenization failed: {e}")))?;
+
+        if encodings.len() != kept_len {
+            return Err(Status::internal(format!(
+                "Tokenizer returned {} encodings for {} prompts",
+                encodings.len(),
+                kept_len
+            )));
+        }
+
+        let seq_len = encodings.first().map(|e| e.len()).unwrap_or(0);
+        if seq_len == 0 {
+            return Err(Status::internal("Tokenizer produced empty sequence length"));
+        }
+
+        let mut input_ids = Vec::with_capacity(kept_len * seq_len);
+        let mut attention_mask = Vec::with_capacity(kept_len * seq_len);
+        for enc in &encodings {
+            if enc.len() != seq_len {
+                return Err(Status::internal(format!(
+                    "Uneven padded sequence length: expected {seq_len}, got {}",
+                    enc.len()
+                )));
+            }
+            input_ids.extend(enc.get_ids().iter().map(|&id| id as i64));
+            attention_mask.extend(enc.get_attention_mask().iter().map(|&m| m as i64));
+        }
+
+        // `formatted_batch.ranker_embs` is already interleaved in the exact
+        // `[kept_len, 1 + eff_k, ranker_emb_dim]` layout expected by Triton/OVMS.
+        let ranker_embs_opt = reranker_metadata
+            .include_ranker_embeddings
+            .then_some(formatted_batch.ranker_embs.as_slice());
+
+        let raw_scores = self
+            .reranker_model
+            .get_reranked_scores(
+                &input_ids,
+                &attention_mask,
+                ranker_embs_opt,
+                kept_len,
+                seq_len,
+                Some(reranker_version_num),
+            )
+            .await
+            .map_err(|e| Status::internal(format!("Reranker inference failed: {e}")))?;
+
+        let (reranked_movie_ids, reranked_scores) =
+            get_top_k_desc_scores(&formatted_batch.candidate_ids, &raw_scores, eff_k, top_k);
+
+        debug_assert_eq!(reranked_movie_ids.len(), kept_len * top_k);
+        debug_assert_eq!(reranked_scores.len(), kept_len * top_k);
+
+        // `kept_indices` is strictly ascending because Rayon `filter_map().collect()` preserves order.
+        let mut kept_pos = 0usize;
+        for local_u in 0..n_users {
+            if kept_pos < kept_len && formatted_batch.kept_indices[kept_pos] == local_u {
+                let rr_base = kept_pos * top_k;
+                out_movie_ids.extend_from_slice(&reranked_movie_ids[rr_base..rr_base + top_k]);
+                out_scores.extend_from_slice(&reranked_scores[rr_base..rr_base + top_k]);
+                out_indicators.push(1);
+                kept_pos += 1;
+            } else {
+                let s2_base = local_u * num_candidates;
+                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + top_k]);
+                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + top_k]);
+                out_indicators.push(0);
+            }
+        }
+        debug_assert_eq!(kept_pos, kept_len);
+
+        Ok(())
+    }
+
+    /// Convenience single-batch Stage-3 reranker wrapper returning a standalone `RerankerResponse`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn _make_reranker_request_single_batch(
+        &self,
+        user_ids: &[i32],
+        timestamps: &[i64],
+        candidate_ids: &[i32],
+        candidate_scores: &[f32],
+        user_reprs: &[f32],
+        cand_reprs: &[f32],
+        num_candidates: usize,
+        top_k: Option<usize>,
+        reranker_model_version: Option<i64>,
+    ) -> Result<Response<RerankerResponse>, Status> {
+        let n_users = user_ids.len();
+        if n_users == 0 {
+            return Ok(Response::new(RerankerResponse {
                 movie_ids: Vec::new(),
                 scores: Vec::new(),
                 reranked_indicators: Vec::new(),
             }));
         }
 
-        let reranker_version_num: i64 = match reranker_model_version_choice {
-            Some(VersionChoice::Version(v)) => v,
-            _ => self.get_reranker_model_latest_version().await,
-        };
-
+        let reranker_version_num = self.resolve_reranker_version(reranker_model_version).await?;
         let reranker_bundle = self
             .get_or_fetch_reranker_bundle(Some(reranker_version_num))
             .await
             .map_err(|e| Status::internal(format!("Error while getting reranker bundle: {e}")))?;
 
-        let reranker_metadata = &reranker_bundle.metadata;
-        let prompt_formatter = &reranker_bundle.prompt_formatter;
+        let resolved_top_k = top_k.unwrap_or(reranker_bundle.metadata.eval_top_k);
+        let mut final_movie_ids = Vec::with_capacity(n_users * resolved_top_k);
+        let mut final_scores = Vec::with_capacity(n_users * resolved_top_k);
+        let mut final_indicators = Vec::with_capacity(n_users);
 
-        // `ranked.k` is the candidate stride inside `ranked` (normally `reranker_metadata.num_candidates`).
-        let input_k = if ranked.k > 0 {
-            ranked.k as usize
-        } else {
-            reranker_metadata.num_candidates
-        };
-        let ranker_emb_dim = reranker_metadata.ranker_emb_dim;
-        let out_k = reranker_metadata.eval_top_k.min(input_k);
+        self.append_reranker_single_batch(
+            user_ids,
+            timestamps,
+            candidate_ids,
+            candidate_scores,
+            user_reprs,
+            cand_reprs,
+            num_candidates,
+            resolved_top_k,
+            reranker_version_num,
+            &reranker_bundle,
+            &mut final_movie_ids,
+            &mut final_scores,
+            &mut final_indicators,
+        )
+            .await?;
 
-        if ranked.timestamps.len() != n_users
-            || ranked.movie_ids.len() != n_users * input_k
-            || ranked.scores.len() != n_users * input_k
-            || ranked.user_reprs.len() != n_users * ranker_emb_dim
-            || ranked.cand_reprs.len() != n_users * input_k * ranker_emb_dim
-        {
-            return Err(Status::invalid_argument(format!(
-                "RankedMoviesAndRepr shape mismatch for n_users={n_users}, k={input_k}, emb_dim={ranker_emb_dim}"
-            )));
-        }
-
-        // TODO: make LLM micro-batch size configurable via metadata/runtime (e.g., 4 on GPU, 1-2 on CPU).
-        let reranker_batch_size = 2usize;
-
-        let user_history = self._get_user_history();
-        let pad_movie_ids = vec![user_history.pad_value; reranker_batch_size];
-
-        let mut final_movie_ids: Vec<i32> = Vec::with_capacity(n_users * out_k);
-        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * out_k);
-        // 1 indicator per user (length = n_users); swap to `n_users * out_k` if per-item is desired.
-        let mut final_indicators: Vec<i32> = Vec::with_capacity(n_users);
-
-        for start in (0..n_users).step_by(reranker_batch_size) {
-            let end = (start + reranker_batch_size).min(n_users);
-            let n_users_i = end - start;
-
-            let batch_user_ids = &ranked.user_ids[start..end];
-            let batch_timestamps = &ranked.timestamps[start..end];
-            let batch_movie_ids = &ranked.movie_ids[start * input_k..end * input_k];
-            let batch_scores = &ranked.scores[start * input_k..end * input_k];
-            let batch_user_reprs = &ranked.user_reprs[start * ranker_emb_dim..end * ranker_emb_dim];
-            let batch_cand_reprs =
-                &ranked.cand_reprs[start * input_k * ranker_emb_dim..end * input_k * ranker_emb_dim];
-
-            let (hist_movie_ids, hist_ratings, hist_timestamps) =
-                user_history.get_all_history_before_timestamp(
-                    batch_user_ids,
-                    batch_timestamps,
-                    reranker_metadata.max_prompt_history,
-                    true,
-                );
-
-            // `format_batch_from_padded_i32` skips queries that have no real watch history.
-            let formatted_batch: FormattedBatch = prompt_formatter.format_batch_from_padded_i32(
-                batch_user_ids,
-                &pad_movie_ids[..n_users_i],
-                batch_timestamps,
-                &hist_movie_ids,
-                &hist_ratings,
-                &hist_timestamps,
-                reranker_metadata.max_prompt_history,
-                user_history.pad_value,
-                batch_movie_ids,
-                batch_scores,
-                batch_user_reprs,
-                batch_cand_reprs,
-                &[],
-                0,
-                false,
-                false,
-            );
-
-            let kept_len = formatted_batch.kept_indices.len();
-
-            // Fast path: every user in this micro-batch is cold-start; skip Triton reranker call.
-            if kept_len == 0 {
-                for local_u in 0..n_users_i {
-                    let s2_base = local_u * input_k;
-                    final_movie_ids
-                        .extend_from_slice(&batch_movie_ids[s2_base..s2_base + out_k]);
-                    final_scores.extend_from_slice(&batch_scores[s2_base..s2_base + out_k]);
-                    final_indicators.push(0);
-                }
-                continue;
-            }
-
-            let eff_k = formatted_batch.effective_top_k;
-            let emb_dim = formatted_batch.ranker_out_features;
-            debug_assert_eq!(eff_k, input_k.min(prompt_formatter.top_k()));
-
-            // `formatted_batch.ranker_embs` is interleaved per kept user:
-            // [user_emb_0, cand_embs_0 (eff_k), user_emb_1, cand_embs_1 (eff_k), ...]
-            let row_emb_stride = (1 + eff_k) * emb_dim;
-            let mut kept_user_reprs = Vec::with_capacity(kept_len * emb_dim);
-            let mut kept_cand_reprs = Vec::with_capacity(kept_len * eff_k * emb_dim);
-            for row_chunk in formatted_batch.ranker_embs.chunks_exact(row_emb_stride) {
-                kept_user_reprs.extend_from_slice(&row_chunk[..emb_dim]);
-                kept_cand_reprs.extend_from_slice(&row_chunk[emb_dim..]);
-            }
-
-            let rerank_req = Request::new(RerankRequest {
-                n_users: kept_len as u32,
-                k: Some(out_k as u32),
-                prompts: formatted_batch.prompts,
-                candidate_ids: formatted_batch.candidate_ids,
-                user_reprs: kept_user_reprs,
-                cand_reprs: kept_cand_reprs,
-                reranker_model_version: Some(reranker_version_num),
-            });
-
-            let reranked: RerankResponse = self.rerank(rerank_req).await?.into_inner();
-            debug_assert_eq!(reranked.movie_ids.len(), kept_len * out_k);
-            debug_assert_eq!(reranked.scores.len(), kept_len * out_k);
-
-            // `kept_indices` is strictly ascending because Rayon `filter_map().collect()` preserves order.
-            let mut kept_pos = 0usize;
-            for local_u in 0..n_users_i {
-                if kept_pos < kept_len && formatted_batch.kept_indices[kept_pos] == local_u {
-                    let rr_base = kept_pos * out_k;
-                    final_movie_ids
-                        .extend_from_slice(&reranked.movie_ids[rr_base..rr_base + out_k]);
-                    final_scores.extend_from_slice(&reranked.scores[rr_base..rr_base + out_k]);
-                    final_indicators.push(1);
-                    kept_pos += 1;
-                } else {
-                    let s2_base = local_u * input_k;
-                    final_movie_ids
-                        .extend_from_slice(&batch_movie_ids[s2_base..s2_base + out_k]);
-                    final_scores.extend_from_slice(&batch_scores[s2_base..s2_base + out_k]);
-                    final_indicators.push(0);
-                }
-            }
-            debug_assert_eq!(kept_pos, kept_len);
-        }
-
-        Ok(Response::new(RerankResponse {
+        Ok(Response::new(RerankerResponse {
             movie_ids: final_movie_ids,
             scores: final_scores,
             reranked_indicators: final_indicators,
         }))
     }
+
+    /// Zero-copy Stage-2 (GATv2 ranker) -> Stage-3 (Qwen2.5 reranker) pipeline operating directly
+    /// on Stage-1 candidate slices.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn _rerank_slices(
+        &self,
+        user_ids: &[i32],
+        timestamps: &[i64],
+        user_embeddings: &[f32],
+        candidate_ids: &[i32],
+        ranker_top_k: Option<usize>,
+        reranker_top_k: Option<usize>,
+        ranker_model_version: Option<i64>,
+        reranker_model_version: Option<i64>,
+    ) -> Result<RerankerResponse, Status> {
+        let n_users = user_ids.len();
+        if n_users == 0 {
+            return Ok(RerankerResponse {
+                movie_ids: Vec::new(),
+                scores: Vec::new(),
+                reranked_indicators: Vec::new(),
+            });
+        }
+
+        if timestamps.len() != n_users {
+            return Err(Status::invalid_argument(format!(
+                "timestamps length ({}) must match user_ids length ({n_users})",
+                timestamps.len()
+            )));
+        }
+        if candidate_ids.len() % n_users != 0 {
+            return Err(Status::invalid_argument(format!(
+                "candidate_ids length ({}) must be a multiple of n_users ({n_users})",
+                candidate_ids.len()
+            )));
+        }
+
+        let num_candidates = candidate_ids.len() / n_users;
+
+        let (ranker_version_num, reranker_version_num) = tokio::try_join!(
+            self.resolve_ranker_version(ranker_model_version),
+            self.resolve_reranker_version(reranker_model_version),
+        )?;
+
+        let (ranker_metadata, reranker_bundle) = tokio::try_join!(
+            self.get_or_fetch_ranker_metadata(Some(VersionChoice::Version(ranker_version_num))),
+            self.get_or_fetch_reranker_bundle(Some(reranker_version_num)),
+        )
+            .map_err(|e| Status::internal(format!("Error getting ranker/reranker metadata: {e}")))?;
+
+        let reranker_metadata = &reranker_bundle.metadata;
+
+        if num_candidates != ranker_metadata.num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "Input candidate count ({num_candidates}) must match ranker num_candidates ({})",
+                ranker_metadata.num_candidates
+            )));
+        }
+        if ranker_metadata.out_features != reranker_metadata.ranker_emb_dim {
+            return Err(Status::internal(format!(
+                "Ranker out_features ({}) does not match reranker ranker_emb_dim ({})",
+                ranker_metadata.out_features, reranker_metadata.ranker_emb_dim
+            )));
+        }
+
+        let resolved_ranker_top_k = ranker_top_k.unwrap_or(reranker_metadata.num_candidates);
+        let resolved_reranker_top_k = reranker_top_k.unwrap_or(reranker_metadata.eval_top_k);
+
+        if resolved_ranker_top_k == 0 || resolved_ranker_top_k > num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "ranker_top_k ({resolved_ranker_top_k}) must be in 1..={num_candidates}"
+            )));
+        }
+        if resolved_ranker_top_k != reranker_metadata.num_candidates {
+            return Err(Status::invalid_argument(format!(
+                "ranker_top_k ({resolved_ranker_top_k}) must match reranker num_candidates ({})",
+                reranker_metadata.num_candidates
+            )));
+        }
+        if resolved_reranker_top_k == 0 || resolved_reranker_top_k > resolved_ranker_top_k {
+            return Err(Status::invalid_argument(format!(
+                "reranker_top_k ({resolved_reranker_top_k}) must be in 1..={resolved_ranker_top_k}"
+            )));
+        }
+
+        let ranker_batch_size = ranker_metadata.batch_size;
+        let ranker_emb_dim = ranker_metadata.out_features;
+        let embed_len = ranker_metadata.embed_len;
+        if user_embeddings.len() != n_users * embed_len {
+            return Err(Status::invalid_argument(format!(
+                "user_embeddings length ({}) must equal n_users * embed_len ({})",
+                user_embeddings.len(),
+                n_users * embed_len
+            )));
+        }
+
+        let searcher = self.searcher.load();
+        let labels = vec![1i32; ranker_batch_size.min(n_users) * num_candidates];
+
+        let mut final_movie_ids: Vec<i32> = Vec::with_capacity(n_users * resolved_reranker_top_k);
+        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * resolved_reranker_top_k);
+        let mut final_reranked_indicators: Vec<i32> = Vec::with_capacity(n_users);
+
+        for start in (0..n_users).step_by(ranker_batch_size) {
+            let end = (start + ranker_batch_size).min(n_users);
+            let n_users_i = end - start;
+
+            let chunk_user_ids = &user_ids[start..end];
+            let chunk_timestamps = &timestamps[start..end];
+            let chunk_user_emb = &user_embeddings[start * embed_len..end * embed_len];
+            let chunk_candidate_ids =
+                &candidate_ids[start * num_candidates..end * num_candidates];
+            let chunk_labels = &labels[..n_users_i * num_candidates];
+
+            // Stage 2: score all `num_candidates` (e.g. 100) and extract GATv2 representations
+            let (raw_scores, batch_user_reprs, raw_cand_reprs) = self
+                ._make_ranker_request_single_batch(
+                    chunk_user_ids,
+                    chunk_timestamps,
+                    chunk_user_emb,
+                    chunk_candidate_ids,
+                    chunk_labels,
+                    &ranker_metadata,
+                    ranker_version_num,
+                    &searcher,
+                    &self.user_history,
+                )
+                .await?;
+
+            // Sort and trim Stage-2 candidates from `num_candidates` (100) -> `resolved_ranker_top_k` (20)
+            let (top_movie_ids, top_scores, top_cand_reprs) = get_top_k_desc_diagnostic(
+                n_users_i,
+                chunk_candidate_ids,
+                &raw_scores,
+                &raw_cand_reprs,
+                num_candidates,
+                resolved_ranker_top_k,
+                ranker_emb_dim,
+            );
+
+            // Stage 3: micro-batch through Qwen2.5 reranker
+            for start2 in (0..n_users_i).step_by(self.reranker_batch_size) {
+                let end2 = (start2 + self.reranker_batch_size).min(n_users_i);
+
+                let batch_user_ids = &chunk_user_ids[start2..end2];
+                let batch_timestamps = &chunk_timestamps[start2..end2];
+                let batch_movie_ids =
+                    &top_movie_ids[start2 * resolved_ranker_top_k..end2 * resolved_ranker_top_k];
+                let batch_scores =
+                    &top_scores[start2 * resolved_ranker_top_k..end2 * resolved_ranker_top_k];
+                let batch_user_reprs_slice =
+                    &batch_user_reprs[start2 * ranker_emb_dim..end2 * ranker_emb_dim];
+                let batch_cand_reprs = &top_cand_reprs[start2
+                    * resolved_ranker_top_k
+                    * ranker_emb_dim
+                    ..end2 * resolved_ranker_top_k * ranker_emb_dim];
+
+                self.append_reranker_single_batch(
+                    batch_user_ids,
+                    batch_timestamps,
+                    batch_movie_ids,
+                    batch_scores,
+                    batch_user_reprs_slice,
+                    batch_cand_reprs,
+                    resolved_ranker_top_k,
+                    resolved_reranker_top_k,
+                    reranker_version_num,
+                    &reranker_bundle,
+                    &mut final_movie_ids,
+                    &mut final_scores,
+                    &mut final_reranked_indicators,
+                )
+                    .await?;
+            }
+        }
+
+        Ok(RerankerResponse {
+            movie_ids: final_movie_ids,
+            scores: final_scores,
+            reranked_indicators: final_reranked_indicators,
+        })
+    }
+
+    pub async fn _rerank(
+        &self,
+        ranker_request: &RankerRequest,
+    ) -> Result<Response<RerankerResponse>, Status> {
+        let candidates_resp = ranker_request
+            .candidates_resp
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing candidates_resp"))?;
+
+        let resp = self
+            ._rerank_slices(
+                &candidates_resp.user_ids,
+                &ranker_request.timestamps,
+                &candidates_resp.user_embeddings,
+                &candidates_resp.candidate_ids,
+                ranker_request.k.map(|v| v as usize),
+                ranker_request.reranker_top_k.map(|v| v as usize),
+                ranker_request.ranker_model_version,
+                ranker_request.reranker_model_version,
+            )
+            .await?;
+
+        Ok(Response::new(resp))
+    }
+}
+
+/// Shared ANN search + watch-history filtering helper reusing hash buffers across users.
+fn search_unwatched_candidates(
+    user_ids: &[i32],
+    timestamps: &[i64],
+    user_embeddings: &[f32],
+    user_history: &UserHistory,
+    searcher: &Searcher,
+    num_candidates: usize,
+) -> Result<Vec<i32>, Status> {
+    let n_users = user_ids.len();
+    if n_users == 0 || num_candidates == 0 {
+        return Ok(Vec::new());
+    }
+
+    let n_hists: Vec<usize> = user_history.get_history_count_before_timestamp(user_ids, timestamps);
+    let max_n_hist: usize = n_hists.iter().copied().max().unwrap_or(0);
+
+    let history_movie_ids: Vec<i32> = if max_n_hist > 0 {
+        user_history.get_history_before_timestamp(user_ids, timestamps, max_n_hist, true).0
+    } else {
+        Vec::new()
+    };
+
+    let n_srch = min(num_candidates + max_n_hist, searcher.get_num_catalog_movies(),);
+    let nearest: Vec<Matches> = searcher
+        .search(user_embeddings, Some(n_srch))
+        .map_err(|e| Status::internal(format!("Vector search failed: {e}")))?;
+
+    let offset_to_id: i32 = searcher.get_offset_to_id() as i32;
+    let pad_value = user_history.pad_value;
+
+    let mut final_candidates: Vec<i32> = Vec::with_capacity(n_users * num_candidates);
+    let mut watched_set: FxHashSet<i32> = FxHashSet::default();
+    let mut seen: FxHashSet<i32> = FxHashSet::default();
+
+    for (i, match_row) in nearest.iter().enumerate() {
+        watched_set.clear();
+        if max_n_hist > 0 {
+            let hist_start = i * max_n_hist;
+            for &id in &history_movie_ids[hist_start..hist_start + max_n_hist] {
+                if id == pad_value {
+                    break;
+                }
+                watched_set.insert(id);
+            }
+        }
+
+        let row_start = final_candidates.len();
+
+        // First pass: append up to `num_candidates` unwatched items directly
+        for &key in &match_row.keys {
+            if final_candidates.len() - row_start >= num_candidates {
+                break;
+            }
+            let id = key as i32 + offset_to_id;
+            if !watched_set.contains(&id) {
+                final_candidates.push(id);
+            }
+        }
+
+        // Backfill with remaining raw ANN hits if history filtering left < `num_candidates`
+        if final_candidates.len() - row_start < num_candidates {
+            seen.clear();
+            seen.extend(final_candidates[row_start..].iter().copied());
+            for &key in &match_row.keys {
+                if final_candidates.len() - row_start >= num_candidates {
+                    break;
+                }
+                let id = key as i32 + offset_to_id;
+                if seen.insert(id) {
+                    final_candidates.push(id);
+                }
+            }
+        }
+    }
+
+    Ok(final_candidates)
 }
 
 #[tonic::async_trait]
@@ -1208,455 +1365,63 @@ impl RecommenderService for Orchestrator {
         &self,
         req: Request<UsersRequest>,
     ) -> Result<Response<CandidatesResponse>, Status> {
-        self._approx_nearest_neighbors(req).await
-    }
-
-    /// Predicts top-`k` unwatched movies per user, sorted descending by Stage-2 ranker score.
-    async fn predict_rank(&self, req: Request<UsersRequest>) -> Result<Response<RankedMovies>, Status> {
         let user_reqs = req.into_inner();
-        let n_users = user_reqs.user_ids.len();
-        if n_users == 0 {
-            return Ok(Response::new(RankedMovies {
-                user_ids: Vec::new(),
-                movie_ids: Vec::new(),
-                scores: Vec::new(),
-                k: 0,
-            }));
-        }
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        let batch_size: usize = ranker_metadata.batch_size;
-        let top_k: usize = ranker_metadata.top_k;
-
-        if n_users <= batch_size {
-            let mut single_req = user_reqs;
-            single_req.n_users = n_users as u32;
-            single_req.k = None;
-            return self._predict_rank_single_batch(Request::new(single_req)).await;
-        }
-
-        let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
-        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * top_k);
-
-        for i0 in (0..n_users).step_by(batch_size) {
-            let i1 = min(i0 + batch_size, n_users);
-
-            let req_i = UsersRequest {
-                user_ids: user_reqs.user_ids[i0..i1].to_vec(),
-                genders: user_reqs.genders[i0..i1].to_vec(),
-                occupations: user_reqs.occupations[i0..i1].to_vec(),
-                ages: user_reqs.ages[i0..i1].to_vec(),
-                timestamps: user_reqs.timestamps[i0..i1].to_vec(),
-                n_users: (i1 - i0) as u32,
-                k: None, // let ANN retrieve `ranker_metadata.num_candidates`
-                query_model_version: user_reqs.query_model_version,
-                ranker_model_version: user_reqs.ranker_model_version,
-                reranker_model_version: user_reqs.reranker_model_version,
-            };
-
-            let ranked_movies_i = self._predict_rank_single_batch(Request::new(req_i)).await?.into_inner();
-            final_candidate_ids.extend(ranked_movies_i.movie_ids);
-            final_scores.extend(ranked_movies_i.scores);
-        }
-
-        Ok(Response::new(RankedMovies {
-            user_ids: user_reqs.user_ids,
-            movie_ids: final_candidate_ids,
-            scores: final_scores,
-            k: top_k as u32,
-        }))
+        self._approx_nearest_neighbors(&user_reqs).await
     }
 
     /// Returns top-`k` movies, scores, and GATv2 user/candidate representations per user:
     /// - `movie_ids`, `scores`: `(n_users * top_k)`
     /// - `user_reprs`: `(n_users * out_features)`
     /// - `cand_reprs`: `(n_users * top_k * out_features)`
-    async fn predict_rank_diagnostic(
+    async fn predict_rank(
         &self,
         req: Request<UsersRequest>,
-    ) -> Result<Response<RankedMoviesAndRepr>, Status> {
+    ) -> Result<Response<RankerResponse>, Status> {
         let user_reqs = req.into_inner();
-        let n_users = user_reqs.user_ids.len();
-        if n_users == 0 {
-            return Ok(Response::new(RankedMoviesAndRepr {
-                user_ids: Vec::new(),
-                timestamps: Vec::new(),
-                movie_ids: Vec::new(),
-                scores: Vec::new(),
-                user_reprs: Vec::new(),
-                cand_reprs: Vec::new(),
-                k: 0,
-            }));
-        }
-
-        let ranker_model_version_choice: Option<VersionChoice> =
-            user_reqs.ranker_model_version.map(VersionChoice::Version);
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(ranker_model_version_choice)
-            .await
-            .map_err(|e| {
-                eprintln!("Failed to fetch ranker metadata: {}", e);
-                Status::internal(format!("Internal metadata error: {}", e))
-            })?;
-
-        let batch_size: usize = ranker_metadata.batch_size;
-        let top_k = ranker_metadata.top_k;
-
-        if n_users <= batch_size {
-            let mut single_req = user_reqs;
-            single_req.n_users = n_users as u32;
-            single_req.k = None;
-            return self._predict_rank_diagnostic(Request::new(single_req)).await;
-        }
-
-        let mut final_candidate_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
-        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * top_k);
-        let mut final_user_repr: Vec<f32> =
-            Vec::with_capacity(n_users * ranker_metadata.out_features);
-        let mut final_cand_repr: Vec<f32> =
-            Vec::with_capacity(n_users * top_k * ranker_metadata.out_features);
-
-        let mut n_users_total = 0usize;
-        for i0 in (0..n_users).step_by(batch_size) {
-            let i1 = min(i0 + batch_size, n_users);
-            let n_users_i = i1 - i0;
-
-            let req_i = UsersRequest {
-                user_ids: user_reqs.user_ids[i0..i1].to_vec(),
-                genders: user_reqs.genders[i0..i1].to_vec(),
-                occupations: user_reqs.occupations[i0..i1].to_vec(),
-                ages: user_reqs.ages[i0..i1].to_vec(),
-                timestamps: user_reqs.timestamps[i0..i1].to_vec(),
-                n_users: n_users_i as u32,
-                k: None, // let ANN retrieve `ranker_metadata.num_candidates`
-                query_model_version: user_reqs.query_model_version,
-                ranker_model_version: user_reqs.ranker_model_version,
-                reranker_model_version: user_reqs.reranker_model_version,
-            };
-
-            let ranked_movies_i = self
-                ._predict_rank_diagnostic(Request::new(req_i))
-                .await?
-                .into_inner();
-
-            debug_assert_eq!(ranked_movies_i.k as usize, top_k);
-            debug_assert_eq!(ranked_movies_i.movie_ids.len(), n_users_i * top_k);
-
-            final_candidate_ids.extend(ranked_movies_i.movie_ids);
-            final_scores.extend(ranked_movies_i.scores);
-            final_user_repr.extend(ranked_movies_i.user_reprs);
-            final_cand_repr.extend(ranked_movies_i.cand_reprs);
-
-            n_users_total += n_users_i;
-        }
-
-        debug_assert_eq!(n_users, n_users_total);
-        debug_assert_eq!(final_candidate_ids.len(), n_users * top_k);
-        debug_assert_eq!(final_scores.len(), n_users * top_k);
-        debug_assert_eq!(final_user_repr.len(), n_users * ranker_metadata.out_features);
-        debug_assert_eq!(
-            final_cand_repr.len(),
-            n_users * top_k * ranker_metadata.out_features
-        );
-
-        Ok(Response::new(RankedMoviesAndRepr {
-            user_ids: user_reqs.user_ids,
-            timestamps: user_reqs.timestamps,
-            movie_ids: final_candidate_ids,
-            scores: final_scores,
-            user_reprs: final_user_repr,
-            cand_reprs: final_cand_repr,
-            k: top_k as u32,
-        }))
+        self._predict_rank(&user_reqs).await
     }
 
-    async fn ranks_only(
-        &self,
-        request: Request<UsersRankOnlyRequest>,
-    ) -> Result<Response<RankedMovies>, Status> {
-        let rank_req = request.into_inner();
-        let user_ids = rank_req.user_ids;
-        let timestamps = rank_req.timestamps;
-
-        let query_model_version_choice: Option<VersionChoice> =
-            rank_req.query_model_version.map(VersionChoice::Version);
-        let ranker_model_version_choice: Option<VersionChoice> =
-            rank_req.ranker_model_version.map(VersionChoice::Version);
-
-        let user_req_opt: Option<Request<UsersRequest>> = self.user_db.get_request(
-            &user_ids,
-            &timestamps,
-            query_model_version_choice.clone(),
-            ranker_model_version_choice.clone(),
-            None,
-        );
-
-        let request = user_req_opt.ok_or_else(|| {
-            Status::invalid_argument("None of the requested user IDs were found or valid")
-        })?;
-
-        let users_request = request.into_inner();
-        let user_embeddings = self
-            .query_model
-            .get_users_embeddings(users_request, query_model_version_choice)
-            .await
-            .map_err(|e| Status::internal(format!("user embedding: {}", e)))?;
-
-        let ranked_movies = self
-            ._make_ranker_request_single_batch(
-                &user_ids,
-                &timestamps,
-                &user_embeddings,
-                &rank_req.candidate_ids,
-                ranker_model_version_choice,
-            )
-            .await?;
-
-        Ok(Response::new(ranked_movies))
-    }
-
+    /// Runs Stage-1 ANN -> Stage-2 GATv2 Ranker -> Stage-3 Qwen2.5 Reranker end-to-end.
     async fn predict_and_rerank(
         &self,
         req: Request<UsersRequest>,
-    ) -> Result<Response<RerankResponse>, Status> {
-        let user_reqs: UsersRequest = req.into_inner();
-        let n_users = user_reqs.user_ids.len();
-        if n_users == 0 {
-            return Ok(Response::new(RerankResponse {
+    ) -> Result<Response<RerankerResponse>, Status> {
+        let user_reqs = req.into_inner();
+        if user_reqs.user_ids.is_empty() {
+            return Ok(Response::new(RerankerResponse {
                 movie_ids: Vec::new(),
                 scores: Vec::new(),
                 reranked_indicators: Vec::new(),
             }));
         }
 
-        let ranker_version_num: i64 = match user_reqs.ranker_model_version {
-            Some(v) => v,
-            None => self.get_ranker_model_latest_version().await,
-        };
-
-        let reranker_version_num: i64 = match user_reqs.reranker_model_version {
-            Some(v) => v,
-            None => self.get_reranker_model_latest_version().await,
-        };
-
-        let ranker_metadata = self
-            .get_or_fetch_ranker_metadata(Some(VersionChoice::Version(ranker_version_num)))
-            .await
-            .map_err(|e| Status::internal(format!("Error getting ranker metadata: {e}")))?;
-
-        let reranker_metadata = self
-            .get_or_fetch_reranker_metadata(Some(reranker_version_num))
-            .await
-            .map_err(|e| Status::internal(format!("Error getting reranker metadata: {e}")))?;
-
-        // ANN retrieves `ranker_metadata.num_candidates` (e.g., 100) per user in a single call.
-        let mut ann_req = user_reqs.clone();
-        ann_req.n_users = n_users as u32;
-        ann_req.k = None;
-        let candidates_resp: CandidatesResponse = self
-            ._approx_nearest_neighbors(Request::new(ann_req))
+        let candidates_resp = self
+            ._approx_nearest_neighbors(&user_reqs)
             .await?
             .into_inner();
 
-        let ranker_batch_size = ranker_metadata.batch_size;
-        let num_candidates = ranker_metadata.num_candidates;
-        let ranker_top_k = ranker_metadata.top_k;
-        let out_features = ranker_metadata.out_features;
-        let embed_len = ranker_metadata.embed_len;
-        let reranker_out_k = reranker_metadata.eval_top_k.min(ranker_top_k);
+        let resp = self
+            ._rerank_slices(
+                &candidates_resp.user_ids,
+                &user_reqs.timestamps,
+                &candidates_resp.user_embeddings,
+                &candidates_resp.candidate_ids,
+                user_reqs.ranker_top_k.map(|v| v as usize),
+                user_reqs.reranker_top_k.map(|v| v as usize),
+                user_reqs.ranker_model_version,
+                user_reqs.reranker_model_version,
+            )
+            .await?;
 
-        let mut final_movie_ids: Vec<i32> = Vec::with_capacity(n_users * reranker_out_k);
-        let mut final_scores: Vec<f32> = Vec::with_capacity(n_users * reranker_out_k);
-        let mut final_reranked_indicators: Vec<i32> = Vec::with_capacity(n_users);
-
-        for start in (0..n_users).step_by(ranker_batch_size) {
-            let end = (start + ranker_batch_size).min(n_users);
-            let n_users_i = end - start;
-
-            let emb_start = start * embed_len;
-            let emb_end = end * embed_len;
-            let cand_start = start * num_candidates;
-            let cand_end = end * num_candidates;
-
-            let mut raw_ranked: RankedMoviesAndRepr = self
-                ._make_ranker_diagnostic_request_single_batch(
-                    &user_reqs.user_ids[start..end],
-                    &user_reqs.timestamps[start..end],
-                    &candidates_resp.user_embeddings[emb_start..emb_end],
-                    &candidates_resp.candidate_ids[cand_start..cand_end],
-                    Some(VersionChoice::Version(ranker_version_num)),
-                )
-                .await?;
-
-            // Sort and trim Stage-2 candidates from `num_candidates` (100) -> `ranker_top_k` (20)
-            let (top_movie_ids, top_scores, top_cand_repr) = get_top_k_desc_diagnostic(
-                n_users_i,
-                &mut raw_ranked.movie_ids,
-                &mut raw_ranked.scores,
-                &mut raw_ranked.cand_reprs,
-                num_candidates,
-                ranker_top_k,
-                out_features,
-            );
-
-            let ranked_top_k = RankedMoviesAndRepr {
-                user_ids: raw_ranked.user_ids,
-                timestamps: raw_ranked.timestamps,
-                movie_ids: top_movie_ids,
-                scores: top_scores,
-                user_reprs: raw_ranked.user_reprs,
-                cand_reprs: top_cand_repr,
-                k: ranker_top_k as u32,
-            };
-
-            let reranked: RerankResponse = self
-                ._make_reranker_request(
-                    ranked_top_k,
-                    Some(VersionChoice::Version(reranker_version_num)),
-                )
-                .await?
-                .into_inner();
-
-            final_movie_ids.extend(reranked.movie_ids);
-            final_scores.extend(reranked.scores);
-            final_reranked_indicators.extend(reranked.reranked_indicators);
-        }
-
-        Ok(Response::new(RerankResponse {
-            movie_ids: final_movie_ids,
-            scores: final_scores,
-            reranked_indicators: final_reranked_indicators,
-        }))
+        Ok(Response::new(resp))
     }
 
-    /// Tokenizes rendered prompts, interleaves Stage-2 embeddings into `[n_users, 1 + num_cands, emb_dim]`,
-    /// calls Triton `qwen-reranker`, and returns top-`req.top_k` movies per user sorted descending by log-prob.
+    /// Runs Stage-2 GATv2 Ranker -> Stage-3 Qwen2.5 Reranker on pre-fetched Stage-1 candidates.
     async fn rerank(
         &self,
-        request: Request<RerankRequest>,
-    ) -> Result<Response<RerankResponse>, Status> {
+        request: Request<RankerRequest>,
+    ) -> Result<Response<RerankerResponse>, Status> {
         let req = request.into_inner();
-        let n_users = req.prompts.len();
-        if n_users == 0 {
-            return Ok(Response::new(RerankResponse {
-                movie_ids: Vec::new(),
-                scores: Vec::new(),
-                reranked_indicators: Vec::new(),
-            }));
-        }
-
-        if req.n_users as usize != n_users {
-            return Err(Status::invalid_argument(format!(
-                "RerankRequest n_users ({}) != prompts.len() ({})",
-                req.n_users, n_users
-            )));
-        }
-
-        // use this rather than metadata because upstream the UsersRequest may have had different number
-        let num_candidates = req.candidate_ids.len() / (req.n_users as usize);
-
-        let reranker_version_num: i64 = match req.reranker_model_version {
-            Some(v) => v,
-            None => self.get_reranker_model_latest_version().await,
-        };
-
-        let bundle = self
-            .get_or_fetch_reranker_bundle(Some(reranker_version_num))
-            .await
-            .map_err(|e| Status::internal(format!("Error loading reranker bundle: {e}")))?;
-
-        let metadata = &bundle.metadata;
-
-        let out_k : usize = match req.k {
-            Some(k) => k.try_into().unwrap(),
-            None => metadata.eval_top_k
-        };
-
-        let emb_dim = metadata.ranker_emb_dim;
-
-        let ranker_embs_opt: Option<Vec<f32>> = if metadata.include_ranker_embeddings {
-            if req.user_reprs.len() != n_users * emb_dim {
-                return Err(Status::invalid_argument(format!(
-                    "RerankRequest user_reprs.len() ({}) != n_users * emb_dim ({} * {})",
-                    req.user_reprs.len(),
-                    n_users,
-                    emb_dim
-                )));
-            }
-            if req.cand_reprs.len() != n_users * num_candidates * emb_dim {
-                return Err(Status::invalid_argument(format!(
-                    "RerankRequest cand_reprs.len() ({}) != n_users * num_candidates * emb_dim ({} * {} * {})",
-                    req.cand_reprs.len(),
-                    n_users,
-                    num_candidates,
-                    emb_dim
-                )));
-            }
-
-            let mut packed = Vec::with_capacity(n_users * (1 + num_candidates) * emb_dim);
-            let cand_stride = num_candidates * emb_dim;
-            for u in 0..n_users {
-                packed.extend_from_slice(&req.user_reprs[u * emb_dim..(u + 1) * emb_dim]);
-                packed.extend_from_slice(&req.cand_reprs[u * cand_stride..(u + 1) * cand_stride]);
-            }
-            Some(packed)
-        } else {
-            None
-        };
-
-        // Tokenize on Tokio's blocking pool (configured for LEFT padding + RIGHT truncation).
-        let tokenizer = Arc::clone(&bundle.tokenizer);
-        let prompts = req.prompts;
-        let encodings = tokio::task::spawn_blocking(move || tokenizer.encode_batch(prompts, true))
-            .await
-            .map_err(|e| Status::internal(format!("Tokenizer join error: {e}")))?
-            .map_err(|e| Status::internal(format!("Tokenizer encode_batch failed: {e}")))?;
-
-        let seq_len = encodings.first().map(|enc| enc.len()).unwrap_or(0);
-        if seq_len == 0 {
-            return Err(Status::invalid_argument(
-                "Tokenizer produced empty sequences (seq_len == 0)",
-            ));
-        }
-
-        let mut input_ids = Vec::with_capacity(n_users * seq_len);
-        let mut attention_mask = Vec::with_capacity(n_users * seq_len);
-        for enc in &encodings {
-            debug_assert_eq!(enc.len(), seq_len);
-            input_ids.extend(enc.get_ids().iter().map(|&id| id as i64));
-            attention_mask.extend(enc.get_attention_mask().iter().map(|&m| m as i64));
-        }
-
-        let mut scores = self
-            .reranker_model
-            .get_reranked_scores(
-                &input_ids,
-                &attention_mask,
-                ranker_embs_opt.as_deref(),
-                n_users,
-                seq_len,
-                Some(reranker_version_num),
-            )
-            .await
-            .map_err(|e| Status::internal(format!("Triton reranker inference failed: {e}")))?;
-
-        let mut candidate_ids = req.candidate_ids;
-        let (top_movie_ids, top_scores) =
-            get_top_k_desc_scores(&mut candidate_ids, &mut scores, num_candidates, out_k);
-
-        Ok(Response::new(RerankResponse {
-            movie_ids: top_movie_ids,
-            scores: top_scores,
-            reranked_indicators: vec![1; n_users],
-        }))
+        self._rerank(&req).await
     }
 }

@@ -37,10 +37,11 @@ use crate::triton::{
     model_infer_request::{InferInputTensor, InferRequestedOutputTensor},
     ModelInferRequest, ModelMetadataRequest, ModelReadyRequest,
 };
+use crate::util;
 use crate::util::resolve_unique_file;
 
 const CLIENT_CONNECT_TIMEOUT: u64 = 5;
-// Handles large batched responses (e.g., RankedMovies for 700_000 user_ids)
+// Handles large batched responses (e.g., RankerResponses for 700_000 user_ids)
 const MAX_MESSAGE_SIZE: usize = 256 * 1024 * 1024;
 
 type BoxError = Box<dyn Error + Send + Sync>;
@@ -161,7 +162,7 @@ impl QueryModelClient {
             .expect("No available versions found for query model");
 
         let query_metadata_uri =
-            build_tfs_metadata_uri(&query_models_path, query_latest_ver, "hyperparameters.json");
+            util::build_tfs_metadata_uri(&query_models_path, query_latest_ver, "hyperparameters.json");
         let query_metadata = QueryModelMetadata::load_from_file(&query_metadata_uri)
             .expect("Error while loading query metadata");
         let mut initial_query_dict = HashMap::new();
@@ -226,7 +227,7 @@ impl QueryModelClient {
         }
 
         let query_metadata_uri =
-            build_tfs_metadata_uri(&self.models_path, query_version_num, "hyperparameters.json");
+            util::build_tfs_metadata_uri(&self.models_path, query_version_num, "hyperparameters.json");
         let new_metadata_arc = Arc::new(QueryModelMetadata::load_from_file(&query_metadata_uri)?);
 
         self.model_metadata_dict.rcu(|current_map| {
@@ -311,7 +312,7 @@ impl RankerModelClient {
         };
 
         let ranker_metadata_uri =
-            build_tfs_metadata_uri(&ranker_models_path, latest_ver, filename);
+            util::build_tfs_metadata_uri(&ranker_models_path, latest_ver, filename);
         let ranker_metadata = RankerModelMetadata::load_from_file(&ranker_metadata_uri)
             .expect("Error while loading ranker metadata");
         let mut initial_ranker_dict = HashMap::new();
@@ -385,7 +386,7 @@ impl RankerModelClient {
         };
 
         let ranker_metadata_uri =
-            build_tfs_metadata_uri(&self.models_path, ranker_version_num, filename);
+            util::build_tfs_metadata_uri(&self.models_path, ranker_version_num, filename);
         let new_metadata_arc =
             Arc::new(RankerModelMetadata::load_from_file(&ranker_metadata_uri)?);
 
@@ -482,7 +483,7 @@ impl CandidateModelClient {
             .expect("No available versions found for candidate model");
 
         let metadata_uri =
-            build_tfs_metadata_uri(&models_path, latest_ver, "hyperparameters.json");
+            util::build_tfs_metadata_uri(&models_path, latest_ver, "hyperparameters.json");
         let query_metadata = QueryModelMetadata::load_from_file(&metadata_uri)
             .expect("Error while reading candidate metadata");
         let mut initial_dict = HashMap::new();
@@ -538,7 +539,7 @@ impl CandidateModelClient {
         }
 
         let metadata_uri =
-            build_tfs_metadata_uri(&self.models_path, version_num, "hyperparameters.json");
+            util::build_tfs_metadata_uri(&self.models_path, version_num, "hyperparameters.json");
         let new_metadata_arc = Arc::new(QueryModelMetadata::load_from_file(&metadata_uri)?);
 
         self.model_metadata_dict.rcu(|current_map| {
@@ -605,7 +606,7 @@ fn load_reranker_bundle(
     movie_tiers_path: &str,
 ) -> Result<Arc<RerankerBundle>, BoxError> {
     let metadata_uri =
-        resolve_triton_metadata_uri(models_path, version_num, "training_hyperparameters.json");
+        util::resolve_triton_metadata_uri(models_path, version_num, "training_hyperparameters.json");
     let metadata = Arc::new(RerankerModelMetadata::load_from_file(&metadata_uri)?);
 
     let tokenizer = Arc::new(load_reranker_tokenizer(
@@ -702,8 +703,7 @@ impl RerankerModelClient {
             latest_ver,
             Arc::clone(&movies_db),
             &movie_tiers_path_str,
-        )
-            .expect("Error while loading initial RerankerBundle");
+        ).expect("Error while loading initial RerankerBundle");
 
         let mut initial_dict = HashMap::new();
         initial_dict.insert(latest_ver, bundle);
@@ -1595,48 +1595,4 @@ impl IntoTensorProto for Vec<String> {
     fn into_64bit_tensor2d(self) -> TensorProto {
         unimplemented!("Conversion to 64-bit tensor is invalid for Vec<String>")
     }
-}
-
-fn build_tfs_metadata_uri(
-    saved_models_uri: &str,
-    model_version_num: i64,
-    filename: &str,
-) -> String {
-    format!(
-        "{}/{}/assets.extra/{}",
-        saved_models_uri.trim_end_matches('/'),
-        model_version_num,
-        filename
-    )
-}
-
-fn build_triton_metadata_uri(
-    triton_models_uri: &str,
-    model_version_num: i64,
-    filename: &str,
-) -> String {
-    format!(
-        "{}/{}/{}",
-        triton_models_uri.trim_end_matches('/'),
-        model_version_num,
-        filename
-    )
-}
-
-/// Checks `{triton_models_uri}/{version}/{filename}` first; if not present on disk,
-/// falls back to `{triton_models_uri}/{filename}` (the layout emitted by `export.py`).
-fn resolve_triton_metadata_uri(
-    triton_models_uri: &str,
-    model_version_num: i64,
-    filename: &str,
-) -> String {
-    let versioned = build_triton_metadata_uri(triton_models_uri, model_version_num, filename);
-    if Path::new(&versioned).exists() {
-        return versioned;
-    }
-    let root_level = format!("{}/{}", triton_models_uri.trim_end_matches('/'), filename);
-    if Path::new(&root_level).exists() {
-        return root_level;
-    }
-    versioned
 }

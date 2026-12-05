@@ -6,9 +6,13 @@ mod user_db_tests {
         include!("helper.rs");
     }
 
+    use std::sync::Arc;
     use inference_engine::app_config::AppConfig;
+    use inference_engine::ranker_model_metadata::RankerModelMetadata;
+    use inference_engine::reranker_model_metadata::RerankerModelMetadata;
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
     use inference_engine::user_db::{UserDb};
+    use inference_engine::util::resolve_triton_metadata_uri;
 
     #[tokio::test]
     pub async fn test_user_db_load() {
@@ -19,16 +23,39 @@ mod user_db_tests {
 
         let user_db : UserDb = UserDb::new(user_db_path).unwrap();
 
-        let query_model_version = Some(VersionChoice::Version(1));
-        let ranker_model_version = Some(VersionChoice::Version(1));
-        let reranker_model_version = Some(VersionChoice::Version(1));
+        let q_ver = 1;
+        let r_ver = 1;
+        let rr_ver = 1;
+
+        //  "ranker_metadata_uri": "../../../src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/1/assets.extra/metadata_batch.json"
+        let filename = if config.ranker_serving_is_batched {
+            "metadata_batch.json"
+        } else {
+            "metadata_single.json"
+        };
+        let ranker_metadata_uri = format!(
+            "{}/{}/assets.extra/{}",
+            config.ranker_models_path.trim_end_matches('/'), r_ver, filename);
+
+        let ranker_metadata = RankerModelMetadata::load_from_file(&ranker_metadata_uri)
+            .expect("Error while loading ranker metadata");
+
+        let reranker_metadata_uri =
+            resolve_triton_metadata_uri(&*config.reranker_models_path, rr_ver,
+                "training_hyperparameters.json");
+        let reranker_metadata =
+            Arc::new(RerankerModelMetadata::load_from_file(&reranker_metadata_uri)?);
+
 
         //UserID::Gender::Age::Occupation::Zip-code
         //1::F::1::10::48067
         let user_ids = vec![1];
         let timestamps = vec![978300719];
         let user_req_opt = user_db.get_request(&user_ids, &timestamps,
-            query_model_version, ranker_model_version, reranker_model_version);
+            Some(q_ver), Some(r_ver), Some(rr_ver),
+            Some(ranker_metadata.num_candidates),
+            Some(ranker_metadata.top_k),
+            Some(reranker_metadata.eval_top_k));
         assert!(user_req_opt.is_some(), "User ID {} should exist in database", user_ids[0]);
         let tonic_req = user_req_opt.unwrap();
 
@@ -43,7 +70,10 @@ mod user_db_tests {
         let user_ids = vec![6040];
         let timestamps = vec![956716207];
         let user_req_opt = user_db.get_request(&user_ids, &timestamps,
-            query_model_version, ranker_model_version, reranker_model_version);
+            Some(q_ver), Some(r_ver), Some(rr_ver),
+            Some(ranker_metadata.num_candidates),
+            Some(ranker_metadata.top_k),
+            Some(reranker_metadata.eval_top_k));
         assert!(user_req_opt.is_some(), "User ID {} should exist in database", user_ids[0]);
         let tonic_req = user_req_opt.unwrap();
 
@@ -57,7 +87,10 @@ mod user_db_tests {
         let user_ids = vec![1, 6040];
         let timestamps = vec![978300719, 956716207];
         let batch_user_req_opt = user_db.get_request(&user_ids, &timestamps,
-            query_model_version, ranker_model_version, reranker_model_version);
+            Some(q_ver), Some(r_ver), Some(rr_ver),
+            Some(ranker_metadata.num_candidates),
+            Some(ranker_metadata.top_k),
+            Some(reranker_metadata.eval_top_k));
         assert!(batch_user_req_opt.is_some(), "User IDs {:?} should exist in database", user_ids.clone());
         let tonic_req = batch_user_req_opt.unwrap();
         let user_req = tonic_req.get_ref();

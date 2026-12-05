@@ -4,8 +4,6 @@ package recommender;
 
 import "tensorflow_serving/apis/get_model_status.proto";
 
-// input for the query model
-
 // input requests identifying a list of user and time, supplemented with demographic information.
 // an individual UsersRequest shouldn't contain more than 256 requests, but it won't be strictly enforced.
 // the optional k is for the ANN search.  optional fields will be looked up in latest version metadata if None and needed.
@@ -20,9 +18,8 @@ message UsersRequest {
   optional int64 query_model_version = 8;
   optional int64 ranker_model_version = 9;
   optional int64 reranker_model_version = 10;
-  //TODO: add these and adjust methods to use them in preference to metadata values
-  //optional unit32 ranker_top_k = 11; // if None, the default for the model is used, e.g. 20, else if <= k the ranker results are sorted and trimmed for this
-  //optional unit32 reranker_top_k = 12; // if None, the default for the model is used, e.g. 5, else if <= k the reranker results are sorted and trimmed for this
+  optional uint32 ranker_top_k = 11; // if None, the default for the model is used, e.g. 20, else if <= k the ranker results are sorted and trimmed for this
+  optional uint32 reranker_top_k = 12; // if None, the default for the model is used, e.g. 5, else if <= k the reranker results are sorted and trimmed for this
 }
 
 // Response message containing the user embedding and retrieved candidate IDs.  candidate_ids is currently a flat vector
@@ -33,22 +30,12 @@ message CandidatesResponse {
 }
 
 message RankerRequest {
-  CandidatesResponse candidates_resp = 1;
+  CandidatesResponse candidates_resp = 1; //implicitly Optional in proto3
   repeated int64 timestamps = 2;
   optional uint32 k = 3; // if none, the default for the ranker model is used.
   optional int64 ranker_model_version = 4;
   optional int64 reranker_model_version = 5;
-}
-
-//TODO: replace use of these with UsersRequest and or RankerRequest.
-// input request to return scored candidate_ids.  candidate_ids is currently a flat vector
-message UsersRankOnlyRequest {
-  repeated int32 user_ids = 1;
-  repeated int64 timestamps = 2;
-  repeated int32 candidate_ids = 3;
-  optional int64 query_model_version = 4;
-  optional int64 ranker_model_version = 5;
-  optional int64 reranker_model_version = 6;
+  optional uint32 reranker_top_k = 6; // if None, the default for the model is used, e.g. 5, else if <= k the reranker results are sorted and trimmed for this
 }
 
 //input request for movie embeddings from tower candidate model which needs movie_ids and genres.
@@ -59,8 +46,6 @@ message MoviesRequest {
   optional int64 candidate_model_version = 4;
 }
 
-// input for the graph ranker model
-
 // The output from your orchestrator containing parallel vectors of movie_ids and their model scores
 //NOTE: default gRPC max message size is 4MB.  For 100,000 user_ids, thie object is about 40MB,
 // so configure the Rust tonic server and the calling client to accept larger payloads using
@@ -70,39 +55,42 @@ message RankedMovies {
   repeated int32 user_ids = 1;
   repeated int32 movie_ids = 2; // "repeated" means it's a Vec in Rust
   repeated float scores = 3;
-  uint32 k = 4;
+  uint32 k = 4; //TODO remove this as it is implicitly present as movie_ids.len()/user_ids.len()
   // if choose to pass titles back, use a map of unique ids to title to reduce space:
   //map<int32, string> unique_movie_titles = 5;
 }
 
-message RankedMoviesAndRepr {
-  repeated int32 user_ids = 1; //shape (n_users)
-  repeated int64 timestamps = 2; //shape (n_users)
-  repeated int32 movie_ids = 3; // shape (n_users * k)
-  repeated float scores = 4;   // shape (n_users * k)
-  repeated float user_reprs = 5; // shape (n_users * ranker_out_features)
-  repeated float cand_reprs = 6; // shape (n_users * k * ranker_out_features)
-  uint32 k = 7; // ranker top_k, but might be larger if qas requested
+//response to a RankerRequest.  k = cand_reprs.len()/user_reprs.len();  n_users=scores/k
+message RankerResponse {
+  repeated int32 movie_ids = 1;   // shape (n_users * k)
+  repeated float scores = 2;   // shape (n_users * k)
+  repeated float user_reprs = 3; // shape (n_users * ranker_out_features)
+  repeated float cand_reprs = 4; // shape (n_users * k * ranker_out_features)
 }
 
-message RerankRequest {
+message PromptRequest {
+    RankerResponse ranker_response = 1; //movie_ids, scores, user_reprs, cand_reprs
+    repeated int32 user_ids = 2;
+    repeated int64 timestamps = 3;
+    optional uint32 k = 4; // top_k to return.  if none, the default is read from reranker metadata
+    optional int64 reranker_model_version = 5;
+}
+
+message RerankerRequest {
+  RankerResponse ranker_response = 1;
   // Number of users in the batch
-  uint32 n_users = 1;
+  uint32 n_users = 2;
   // Number of top candidates per user to keep (e.g. k = 5)
-  optional uint32 k = 2;
+  optional uint32 k = 3;
   // Rendered prompt per user (length = n_users), containing <|vision_pad|> placeholders
-  repeated string prompts = 3;
-  // Flattened candidate movie IDs (length = n_users * top_k)
-  repeated int32 candidate_ids = 4;
-  // Optional flattened 24-dim Stage-2 GATv2 user representations (length = n_users * 24)
-  repeated float user_reprs = 5;
-  // Optional flattened 24-dim Stage-2 GATv2 candidate representations (length = n_users * top_k * 24)
-  repeated float cand_reprs = 6;
+  repeated string prompts = 4;
+  // Flattened candidate movie IDs (length = n_users * ranker_top_k).  same length as ranker_response.scores
+  repeated int32 candidate_ids = 5;
   // reranker model version:
-  optional int64 reranker_model_version = 7;
+  optional int64 reranker_model_version = 6;
 }
 
-message RerankResponse {
+message RerankerResponse {
   // Flattened movie IDs sorted in descending order of reranker score per user (length = n_users * top_k)
   repeated int32 movie_ids = 1;
   // Flattened log-prob / logit scores corresponding to movie_ids (length = n_users * top_k)
@@ -113,21 +101,16 @@ message RerankResponse {
 
 // methods available for the service
 service RecommenderService {
-  // request to return top_k unwatched recommended movies for the user, descending order by score from rank model
-  rpc PredictRank (UsersRequest) returns (RankedMovies);
-  // same as RankedMovies but also returns the tower embeddings
-  rpc PredictRankDiagnostic (UsersRequest) returns (RankedMoviesAndRepr);
-
-  // request to return all of the candidate_ids, not reordered nor truncated
-  rpc RanksOnly(UsersRankOnlyRequest) returns (RankedMovies);
+  // request to return top_k unwatched recommended movies for the user, descending order by score from rank model.
+  // also returns the tower embeddings.  the embeddings are needed by the ranker.
+  rpc PredictRank (UsersRequest) returns (RankerResponse);
 
   // request to return return nearest neighbors of user embedding
   rpc ApproxNearestNeighbors(UsersRequest) returns (CandidatesResponse);
 
-
   // Scores and re-orders TOP_K candidates per user in a single batched forward pass.
-  rpc Rerank (RerankRequest) returns (RerankResponse);
+  rpc Rerank (RankerRequest) returns (RerankerResponse);
 
   // Scores and re-orders reranker TOP_K candidates per user.
-  rpc PredictAndRerank (UsersRequest) returns (RerankResponse);
+  rpc PredictAndRerank (UsersRequest) returns (RerankerResponse);
 }
