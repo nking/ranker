@@ -95,7 +95,8 @@ message RerankerResponse {
   repeated int32 movie_ids = 1;
   // Flattened log-prob / logit scores corresponding to movie_ids (length = n_users * top_k)
   repeated float scores = 2;
-  // Flattened indicators of 1 for reranked, or 0 for only ranked because had no watch history for reranking
+  // Flattened indicators of 1 for reranked, or 0 for only ranked because the user had no watch history for reranking
+  // (length is n_users)
   repeated int32 reranked_indicators = 3;
 }
 
@@ -106,7 +107,7 @@ service RecommenderService {
   rpc PredictRank (UsersRequest) returns (RankerResponse);
 
   // request to return return nearest neighbors of user embedding
-  rpc ApproxNearestNeighbors(UsersRequest) returns (CandidatesResponse);
+  rpc ApproxNearestNeighbors (UsersRequest) returns (CandidatesResponse);
 
   // Scores and re-orders TOP_K candidates per user in a single batched forward pass.
   rpc Rerank (RankerRequest) returns (RerankerResponse);

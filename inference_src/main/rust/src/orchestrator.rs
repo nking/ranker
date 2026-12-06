@@ -836,9 +836,9 @@ impl Orchestrator {
     /// Zero-copy single micro-batch Stage-3 Qwen2.5 reranker call, appending results directly
     /// into caller-owned output vectors.
     ///
-    /// Expects Stage-2 candidates and scores to already be sorted descending per user.
+    /// Expects Stage-2 (ranker) candidates and scores to already be sorted descending per user.
     /// Users with empty watch history bypass Triton/OVMS and fall back to Stage-2 ordering
-    /// with `reranked_indicator = 0`.
+    /// with `reranked_indicator in out_indicators = 0`.
     #[allow(clippy::too_many_arguments)]
     async fn append_reranker_single_batch(
         &self,
@@ -848,8 +848,8 @@ impl Orchestrator {
         candidate_scores: &[f32],
         user_reprs: &[f32],
         cand_reprs: &[f32],
-        num_candidates: usize,
-        top_k: usize,
+        ranker_top_k: usize,
+        reranker_top_k: usize,
         reranker_version_num: i64,
         reranker_bundle: &RerankerBundle,
         out_movie_ids: &mut Vec<i32>,
@@ -865,25 +865,25 @@ impl Orchestrator {
         let prompt_formatter = &reranker_bundle.prompt_formatter;
         let ranker_emb_dim = reranker_metadata.ranker_emb_dim;
 
-        if num_candidates != reranker_metadata.num_candidates {
+        if ranker_top_k != reranker_metadata.num_candidates {
             return Err(Status::invalid_argument(format!(
-                "Reranker expects {} candidates per user, got {num_candidates}",
+                "Reranker expects {} candidates per user, got {ranker_top_k}",
                 reranker_metadata.num_candidates
             )));
         }
-        if top_k == 0 || top_k > num_candidates {
+        if reranker_top_k == 0 || reranker_top_k > ranker_top_k {
             return Err(Status::invalid_argument(format!(
-                "reranker top_k ({top_k}) must be in 1..={num_candidates}"
+                "reranker top_k ({reranker_top_k}) must be in 1..={ranker_top_k}"
             )));
         }
         if timestamps.len() != n_users
-            || candidate_ids.len() != n_users * num_candidates
-            || candidate_scores.len() != n_users * num_candidates
+            || candidate_ids.len() != n_users * ranker_top_k
+            || candidate_scores.len() != n_users * ranker_top_k
             || user_reprs.len() != n_users * ranker_emb_dim
-            || cand_reprs.len() != n_users * num_candidates * ranker_emb_dim
+            || cand_reprs.len() != n_users * ranker_top_k * ranker_emb_dim
         {
             return Err(Status::invalid_argument(format!(
-                "Reranker single-batch shape mismatch for n_users={n_users}, num_candidates={num_candidates}, emb_dim={ranker_emb_dim}"
+                "Reranker single-batch shape mismatch for n_users={n_users}, num_candidates={ranker_top_k}, emb_dim={ranker_emb_dim}"
             )));
         }
 
@@ -924,9 +924,9 @@ impl Orchestrator {
         // Fast path: every user in this micro-batch is cold-start; skip Triton/OVMS call.
         if kept_len == 0 {
             for local_u in 0..n_users {
-                let s2_base = local_u * num_candidates;
-                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + top_k]);
-                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + top_k]);
+                let s2_base = local_u * ranker_top_k;
+                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + reranker_top_k]);
+                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + reranker_top_k]);
                 out_indicators.push(0);
             }
             return Ok(());
@@ -988,24 +988,24 @@ impl Orchestrator {
             .map_err(|e| Status::internal(format!("Reranker inference failed: {e}")))?;
 
         let (reranked_movie_ids, reranked_scores) =
-            get_top_k_desc_scores(&formatted_batch.candidate_ids, &raw_scores, eff_k, top_k);
+            get_top_k_desc_scores(&formatted_batch.candidate_ids, &raw_scores, eff_k, reranker_top_k);
 
-        debug_assert_eq!(reranked_movie_ids.len(), kept_len * top_k);
-        debug_assert_eq!(reranked_scores.len(), kept_len * top_k);
+        debug_assert_eq!(reranked_movie_ids.len(), kept_len * reranker_top_k);
+        debug_assert_eq!(reranked_scores.len(), kept_len * reranker_top_k);
 
         // `kept_indices` is strictly ascending because Rayon `filter_map().collect()` preserves order.
         let mut kept_pos = 0usize;
         for local_u in 0..n_users {
             if kept_pos < kept_len && formatted_batch.kept_indices[kept_pos] == local_u {
-                let rr_base = kept_pos * top_k;
-                out_movie_ids.extend_from_slice(&reranked_movie_ids[rr_base..rr_base + top_k]);
-                out_scores.extend_from_slice(&reranked_scores[rr_base..rr_base + top_k]);
+                let rr_base = kept_pos * reranker_top_k;
+                out_movie_ids.extend_from_slice(&reranked_movie_ids[rr_base..rr_base + reranker_top_k]);
+                out_scores.extend_from_slice(&reranked_scores[rr_base..rr_base + reranker_top_k]);
                 out_indicators.push(1);
                 kept_pos += 1;
             } else {
-                let s2_base = local_u * num_candidates;
-                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + top_k]);
-                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + top_k]);
+                let s2_base = local_u * ranker_top_k;
+                out_movie_ids.extend_from_slice(&candidate_ids[s2_base..s2_base + reranker_top_k]);
+                out_scores.extend_from_slice(&candidate_scores[s2_base..s2_base + reranker_top_k]);
                 out_indicators.push(0);
             }
         }
@@ -1014,7 +1014,8 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Convenience single-batch Stage-3 reranker wrapper returning a standalone `RerankerResponse`.
+    /// Convenience single-batch Stage-3 reranker wrapper operating on Stage-2 inputs and
+    /// returning a standalone `RerankerResponse`.
     #[allow(clippy::too_many_arguments)]
     pub async fn _make_reranker_request_single_batch(
         &self,
@@ -1025,7 +1026,7 @@ impl Orchestrator {
         user_reprs: &[f32],
         cand_reprs: &[f32],
         num_candidates: usize,
-        top_k: Option<usize>,
+        reranker_top_k: Option<usize>,
         reranker_model_version: Option<i64>,
     ) -> Result<Response<RerankerResponse>, Status> {
         let n_users = user_ids.len();
@@ -1043,7 +1044,7 @@ impl Orchestrator {
             .await
             .map_err(|e| Status::internal(format!("Error while getting reranker bundle: {e}")))?;
 
-        let resolved_top_k = top_k.unwrap_or(reranker_bundle.metadata.eval_top_k);
+        let resolved_top_k = reranker_top_k.unwrap_or(reranker_bundle.metadata.eval_top_k);
         let mut final_movie_ids = Vec::with_capacity(n_users * resolved_top_k);
         let mut final_scores = Vec::with_capacity(n_users * resolved_top_k);
         let mut final_indicators = Vec::with_capacity(n_users);

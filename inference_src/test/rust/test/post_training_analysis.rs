@@ -15,6 +15,27 @@ use helper::{get_train_val_test_liked_uris, DataSize, ensure_plotters_font_regis
 use inference_engine::tensorflow::serving::model_spec::VersionChoice;
 use crate::helper::{get_bin_dir, get_config_json_uri, get_movie_tiers_df, get_user_tiers_df, load_and_concat_parquet};
 
+//TODO: refactor to use these terms regarding num_candidates and top_k for various stages:
+//  ranker_num_candidates = number of candidates from ANN search (inference) or from hard negatives list (training).
+//  ranker_top_k = the number of top scored candidates from the ranker model output
+//  reranker_top_k = the number of top scored candidates from the rereanker model output
+//  when none are give for any of those options, the orchestrator and client methods use
+//  the default values found in the model metadata.
+// TODO: refactor to be able to specify which AnalysisType to run the code for.  The reason for
+//     having the 3 different stages, is that the first model might be in development and
+//     the other models aren't relevant for post-training analysis yet.
+//     essentially, refactoring the methods to all be able to proceeed from stage 1 to 3
+//     depending upon AnalysisType.
+// TODO: consider anything the post training analysis does for retrieval in python that is not
+//       calculated here and port it over.
+
+enum AnalysisType {
+    Stage1, // only analyze the retrieval with ANN or hard negs and the query/tower models
+    Stage1Stage2, // only analyze retrieval and ranking results
+    Stage1Stage2Stage3 // analyze retrieval, ranking, reranking
+}
+
+
 struct TestHarness {
     orchestrator: Orchestrator,
     #[allow(dead_code)]
@@ -30,15 +51,27 @@ struct TestHarness {
     num_catalog_users: usize,
     #[allow(dead_code)]
     num_catalog_movies: usize,
-    embed_len: usize,
+    tower_embed_len: usize,
+    ranker_embed_len: usize,
     movie_tiers_df: LazyFrame,
     user_tiers_df: LazyFrame,
     candidate_uri: String,
-    movies_path: String
+    movies_path: String,
+    query_version_num : i64,
+    ranker_version_num : i64,
+    reranker_version_num : i64,
+    analysis_type: AnalysisType
 }
 
 impl TestHarness {
     async fn new() -> Self {
+
+        //EDIT here as needed
+        let q_ver = 1; // query model version
+        let r_ver = 3; // ranker model version
+        let rr_ver = 1; // reranker model version
+        let analysis_type = AnalysisType::Stage1Stage2;
+
         println!("\n[SETUP]: Initializing test resource...");
         let config_path = get_config_json_uri().to_string();
         let config = AppConfig::load_from_file(&config_path)
@@ -110,19 +143,10 @@ impl TestHarness {
         let user_tiers_df : LazyFrame = get_user_tiers_df(&train_history_df, &users_df);
         //print_lazyframe_columns(&mut user_tiers_df).expect("Failed to resolve user_tiers LazyFrame schema!");
 
-        //let pos_test_df = pos_test_df.join(movie_tiers_df.clone(), [col("movie_id")],
-        //    [col("movie_id")], JoinArgs::new(JoinType::Inner));
-        //"user_id", "movie_id", "rating", "timestamp", "tier", "movie_tier", "user_tier"
-        //let pos_test_df = pos_test_df.join(user_tiers_df.clone(), [col("movie_id")],
-        //    [col("user_id")], JoinArgs::new(JoinType::Inner));
-        //print_lazyframe_columns(&mut pos_test_df).expect("Failed to resolve pos_test_df LazyFrame schema!");
-
         let ranker_metadata =
-            orchestrator.get_or_fetch_ranker_metadata(Some(VersionChoice::Version(1)))
+            orchestrator.get_or_fetch_ranker_metadata(Some(VersionChoice::Version(r_ver)))
                 .await.expect("error fetching ranker metadata");
         let _movies_offset = ranker_metadata.num_catalog_users; // when subtracted from min(movie_ids), will be 1
-        let num_catalog_movies = ranker_metadata.num_catalog_movies;
-        let embed_len = ranker_metadata.embed_len;
 
         Self {
             orchestrator: orchestrator,
@@ -130,14 +154,19 @@ impl TestHarness {
             ratings_uris: ratings_uris,
             movies_df: movies_df,
             num_catalog_users: ranker_metadata.num_catalog_users,
-            num_catalog_movies: num_catalog_movies,
-            embed_len: embed_len,
+            num_catalog_movies: ranker_metadata.num_catalog_movies,
+            tower_embed_len: ranker_metadata.embed_len,
+            ranker_embed_len: ranker_metadata.out_features,
             train_history_df: train_history_df,
             pos_test_df: pos_test_df,
             movie_tiers_df: movie_tiers_df,
             user_tiers_df: user_tiers_df,
             candidate_uri: candidate_uri,
-            movies_path: config.movies_path
+            movies_path: config.movies_path,
+            query_version_num: q_ver,
+            ranker_version_num: r_ver,
+            reranker_version_num: rr_ver,
+            analysis_type
         }
     }
 }
@@ -201,9 +230,10 @@ mod post_training_analysis {
     use rustc_hash::FxHashMap;
     use std::cmp::Ordering;
     use std::path::{Path, PathBuf};
+    use clap::ArgAction::Version;
     use serde::{Deserialize, Serialize};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
-    use inference_engine::pb::{CandidatesResponse, RankedMoviesAndRepr, UsersRequest, MoviesRequest, RankedMovies};
+    use inference_engine::pb::{CandidatesResponse, RankerResponse, UsersRequest, MoviesRequest};
     use inference_engine::pb::recommender_service_server::RecommenderService;
     use inference_engine::ranker_model_metadata::RankerModelMetadata;
     use inference_engine::reranker_model_metadata::RerankerModelMetadata;
@@ -243,39 +273,30 @@ mod post_training_analysis {
 
         let harness = TestHarness::new().await;
 
-        //NOTE:  edit these for the models to analyze
-        let q_ver: usize = 1;
-        let r_ver: usize = 3;
-        let rr_ver: usize = 1;
-
-        let query_model_version = Some(VersionChoice::Version(q_ver as i64));
-        let ranker_model_version = Some(VersionChoice::Version(r_ver as i64));
-        let reranker_model_version = Some(VersionChoice::Version(rr_ver as i64));
+        //let query_model_version = Some(VersionChoice::Version(q_ver as i64));
+        //let ranker_model_version = Some(VersionChoice::Version(r_ver as i64));
+        //let reranker_model_version = Some(VersionChoice::Version(rr_ver as i64));
 
         let output_base_dir = get_bin_dir().unwrap().to_string_lossy().into_owned();
         let summary_output_dir = format!(
-            "{}/post_training_analysis_q{:02}_r{:02}",
+            "{}/post_training_analysis_q{:02}_r{:02}_rr{:02}",
             output_base_dir.trim_end_matches('/'),
-            q_ver,
-            r_ver
+            harness.query_version_num,
+            harness.ranker_version_num,
+            harness.reranker_version_num
         );
         let _ = recreate_directory(summary_output_dir.as_str())?;
         let parquet_output_dir = format!(
-            "{}/parquet_metrics_q{:02}_r{:02}",
+            "{}/parquet_metrics_q{:02}_r{:02}_rr{:02}",
             output_base_dir.trim_end_matches('/'),
-            q_ver,
-            r_ver
+            harness.query_version_num,
+            harness.ranker_version_num,
+            harness.reranker_version_num
         );
         let _ = recreate_directory(parquet_output_dir.as_str())?;
 
-        // In `test_analysis()`, right before calling `calc_metrics_at_k`:
-        // Explicit Stage-2 cutoff for the @100 -> @20 funnel (independent of serving `ranker_top_k`)
-        let eval_top_k: usize = 20;
-
         // calculate @k metrics for retrieval and ranking for given model versions
         let _ = calc_metrics_at_k(&harness,
-            query_model_version.clone(), ranker_model_version.clone(), reranker_model_version.clone(),
-            eval_top_k,
             &summary_output_dir, &parquet_output_dir).await?;
 
         println!("wrote to:\n{}\n{}", &summary_output_dir, &parquet_output_dir);
@@ -286,42 +307,28 @@ mod post_training_analysis {
 
     async fn calc_metrics_at_k(
         harness: &TestHarness,
-        query_model_version: Option<VersionChoice>,
-        ranker_model_version: Option<VersionChoice>,
-        reranker_model_version: Option<VersionChoice>,
-        eval_top_k: usize,
         summary_output_dir: &str,
         parquet_output_dir: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
-        let reranker_version_num: i64 = match reranker_model_version {
-            Some(VersionChoice::Version(v)) => v,
-            _ => harness.orchestrator.get_reranker_model_latest_version().await,
-        };
-
         let ranker_metadata = harness
             .orchestrator
-            .get_or_fetch_ranker_metadata(ranker_model_version.clone())
+            .get_or_fetch_ranker_metadata(
+                Some(VersionChoice::Version(harness.ranker_version_num as i64))
+            )
             .await
             .expect("error fetching ranker metadata");
         let ranker_batch_size = ranker_metadata.batch_size;
         let num_candidates = ranker_metadata.num_candidates;
+        let ranker_top_k = ranker_metadata.top_k;
 
         let reranker_metadata = harness
             .orchestrator
-            .get_or_fetch_reranker_metadata(Some(reranker_version_num))
+            .get_or_fetch_reranker_metadata(Some(VersionChoice::Version(harness.query_version_num as i64)))
             .await
             .expect("error fetching reranker metadata");
 
-        // Enforce a true funnel (e.g., 100 -> 20) instead of inheriting ranker_top_k == 100
-        let top_k = eval_top_k;
-        assert!(
-            top_k > 0 && top_k < num_candidates,
-            "Funnel analysis requires 0 < eval_top_k ({}) < num_candidates ({})",
-            top_k,
-            num_candidates
-        );
-        let embed_len = ranker_metadata.embed_len;
+        let reranker_top_k = reranker_metadata.eval_top_k;
 
         // calc retrieval metrics @20 and ranker metrics @20
         // calculate kendall tau and spearman rank correlation between the ranked results too
@@ -363,8 +370,9 @@ mod post_training_analysis {
         // no batch_size constraints for the query model or ANN requests
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
-                query_model_version.clone(), ranker_model_version.clone(),
-                reranker_model_version.clone()).await?;
+                Some(harness.query_version_num), Some(harness.ranker_version_num), Some(harness.reranker_version_num),
+                Some(num_candidates), Some(ranker_top_k), Some(reranker_top_k)
+            ).await?;
         let mut users_request : UsersRequest = tonic_request.into_inner();
         users_request.k = Some(num_candidates as u32);
         let ann_reqs = Request::new(users_request.clone());
@@ -377,15 +385,15 @@ mod post_training_analysis {
 
         for i in (0..n_users).step_by(1){
             let i0 = i * num_candidates;
-            let i1 = i0 + top_k;
+            let i1 = i0 + num_candidates;
             let top = candidate_movie_ids[i0..i1].to_vec();
             top_k_movie_ids.extend(top)
         }
-        assert_eq!(top_k_movie_ids.len(), n_users * top_k);
+        assert_eq!(top_k_movie_ids.len(), n_users * num_candidates);
 
         let n_users = user_ids.len();
 
-        let mut ranker_movie_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
+        let mut ranker_movie_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
 
         // put through ranker
         // a request should be batch_size
@@ -397,16 +405,16 @@ mod post_training_analysis {
             let mut ranked_movies = match harness.orchestrator._make_ranker_request_single_batch(
                 &user_ids[i0..i1],
                 &timestamps[i0..i1],
-                &ann_res.user_embeddings[i0*embed_len..i1*embed_len],
+                &ann_res.user_embeddings[i0*ranker_metadata.embed_len..i1*ranker_metadata.embed_len],
                 &candidate_movie_ids[i0*num_candidates..i1*num_candidates],
-                ranker_model_version.clone()
+                Some(VersionChoice::Version(harness.ranker_version_num))
             ).await {
                 Ok(response) => response,
                 Err(e) => {
                     eprintln!("\n[ERROR] Ranker request failed for user batch indices {} to {}", i0, i1);
                     eprintln!("   - Number of users in batch: {}", i1 - i0);
                     eprintln!("   - Number of candidates sent: {}", (i1 - i0) * num_candidates);
-                    eprintln!("   - Range of embedding elements sent: {}", (i1 - i0) * embed_len);
+                    eprintln!("   - Range of embedding elements sent: {}", (i1 - i0) * ranker_metadata.embed_len);
                     eprintln!("   - Error Details: {:#?}", e);
 
                     // Bubble the error up to the function's return type
@@ -416,12 +424,12 @@ mod post_training_analysis {
 
             //truncate to top_k movies for each user
             let (top_movie_ids, _top_scores) = get_top_k_desc_scores(
-                & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates, top_k
+                & mut ranked_movies.movie_ids, &mut ranked_movies.scores, num_candidates, ranker_top_k
             );
 
             ranker_movie_ids.extend(top_movie_ids);
         }
-        assert_eq!(ranker_movie_ids.len(), n_users * top_k);
+        assert_eq!(ranker_movie_ids.len(), n_users * ranker_top_k);
         // =======================================================================================
         // ======= at this point we have all the retrievals and ranked movie ids for all test users ======
 
@@ -432,7 +440,8 @@ mod post_training_analysis {
             harness,
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_gt_counts,
             &user_ids,
             &ann_res.user_embeddings,
@@ -450,7 +459,8 @@ mod post_training_analysis {
             harness,
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_gt_counts,
             &user_ids,
             &ann_res.user_embeddings,
@@ -468,7 +478,8 @@ mod post_training_analysis {
             harness,
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_gt_counts,
             &user_ids,
             &ann_res.user_embeddings,
@@ -486,7 +497,8 @@ mod post_training_analysis {
             harness,
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_gt_counts,
             &user_ids,
             &ann_res.user_embeddings,
@@ -504,7 +516,8 @@ mod post_training_analysis {
             harness,
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_gt_counts,
             &user_ids,
             &ann_res.user_embeddings,
@@ -520,13 +533,11 @@ mod post_training_analysis {
 
         let ctx_hubness= contextual_hubness(
             harness,
-            query_model_version.clone(),
-            ranker_model_version.clone(),
-            reranker_model_version.clone(),
             &ranker_metadata,
             &reranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_ids,
             &timestamps,
             &parquet_output_dir,
@@ -534,7 +545,8 @@ mod post_training_analysis {
         ).await?;
 
         let rank_agreement = rank_agreement_and_churn(
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_ids,
             &top_k_movie_ids,  // Retriever's Top 20
             &ranker_movie_ids, // Ranker's Top 20
@@ -544,11 +556,10 @@ mod post_training_analysis {
 
         let cold_start_movie_metrics = calc_cold_start_movie_metrics(
             harness,
-            query_model_version.clone(),
-            ranker_model_version.clone(),
             &ranker_metadata,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             &user_ids,
             &timestamps,
             &ann_res.user_embeddings,
@@ -562,12 +573,10 @@ mod post_training_analysis {
 
         let cold_start_user_metrics = calc_cold_start_user_metrics(
             harness,
-            query_model_version.clone(),
-            ranker_model_version.clone(),
-            reranker_model_version.clone(),
             &ranker_metadata,
             &reranker_metadata,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             parquet_output_dir,
             summary_output_dir,
         ).await?;
@@ -575,9 +584,6 @@ mod post_training_analysis {
         // adding t-SNE, UMAP diagnostics
         let embedding_diagnostics = calc_embedding_diagnostics(
             harness,
-            query_model_version.clone(),
-            ranker_model_version.clone(),
-            reranker_model_version.clone(),
             &ranker_metadata,
             summary_output_dir,
         ).await?;
@@ -585,7 +591,7 @@ mod post_training_analysis {
         let cross_metrics_concl = cross_metric_analysis(
             &base_metrics, &coverage, &pop_bias, &diversity, &emb_hubness, &ctx_hubness,
             &rank_agreement, &cold_start_movie_metrics, &cold_start_user_metrics,
-            num_candidates, top_k, summary_output_dir
+            num_candidates,  ranker_top_k, reranker_top_k, summary_output_dir
         ).await?;
 
         // Synthesize and write master `summary_conclusions.json` and `summary_metrics.json`
@@ -602,7 +608,8 @@ mod post_training_analysis {
             &embedding_diagnostics,
             &cross_metrics_concl,
             num_candidates,
-            top_k,
+            ranker_top_k,
+            reranker_top_k,
             summary_output_dir,
         )?;
 
@@ -611,11 +618,9 @@ mod post_training_analysis {
 
     async fn calc_cold_start_movie_metrics(
         harness: &TestHarness,
-        query_model_version: Option<VersionChoice>,
-        ranker_model_version: Option<VersionChoice>,
-        ranker_model_metadata: &Arc<RankerModelMetadata>,
         num_candidates: usize,
-        top_k: usize,
+        ranker_top_k: usize,
+        reranker_top_k: usize,
         user_ids: &[i32],
         timestamps: &[i64],
         user_embeddings: &[f32],
@@ -681,21 +686,21 @@ mod post_training_analysis {
         assert_eq!(new_candidate_movie_ids.len(), n_users * num_candidates);
 
         // Slice out ANN Retrieval @ top_k (e.g. 20) per user
-        let mut new_top_k_movie_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
+        let mut new_top_k_movie_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
         for i in 0..n_users {
             let i0 = i * num_candidates;
-            let i1 = i0 + top_k;
+            let i1 = i0 + ranker_top_k;
             new_top_k_movie_ids.extend_from_slice(&new_candidate_movie_ids[i0..i1]);
         }
-        assert_eq!(new_top_k_movie_ids.len(), n_users * top_k);
+        assert_eq!(new_top_k_movie_ids.len(), n_users * ranker_top_k);
 
         // Run Ranker in batches of `ranker_batch_size` and extract top_k per user
-        let mut top_new_ranked_movie_ids: Vec<i32> = Vec::with_capacity(n_users * top_k);
+        let mut top_new_ranked_movie_ids: Vec<i32> = Vec::with_capacity(n_users * ranker_top_k);
 
         for i0 in (0..n_users).step_by(ranker_batch_size) {
             let i1 = std::cmp::min(i0 + ranker_batch_size, n_users);
 
-            let mut ranked_movies: RankedMovies = harness.orchestrator
+            let mut ranked_movies: RankerResponse = harness.orchestrator
                 ._make_ranker_request_single_batch_impl(
                     &user_ids[i0..i1],
                     &timestamps[i0..i1],
@@ -712,12 +717,12 @@ mod post_training_analysis {
                 &mut ranked_movies.movie_ids,
                 &mut ranked_movies.scores,
                 num_candidates,
-                top_k,
+                ranker_top_k,
             );
 
             top_new_ranked_movie_ids.extend(batch_top_ids);
         }
-        assert_eq!(top_new_ranked_movie_ids.len(), n_users * top_k);
+        assert_eq!(top_new_ranked_movie_ids.len(), n_users * ranker_top_k);
 
         // Build updated movie_tiers_df and pos_test_df
         let new_catalog_size = new_movies_catalog.len() / embed_len;
@@ -771,8 +776,8 @@ mod post_training_analysis {
 
         // Evaluate Retrieval @ num_candidates (100), Retrieval @ top_k (20), and Ranker @ top_k (20)
         let tag_retr_100 = format!("retrieval_ann_{}_cold_start_movies", num_candidates);
-        let tag_retr_20 = format!("retrieval_ann_{}_cold_start_movies", top_k);
-        let tag_ranker_20 = format!("ranker_{}_cold_start_movies", top_k);
+        let tag_retr_20 = format!("retrieval_ann_{}_cold_start_movies", ranker_top_k);
+        let tag_ranker_20 = format!("ranker_{}_cold_start_movies", ranker_top_k);
 
         let (res_retr_100, concl_retr_100) = _metrics0(
             num_candidates,
@@ -790,7 +795,7 @@ mod post_training_analysis {
         ).expect(&format!("{} failed", tag_retr_100));
 
         let (res_retr_20, concl_retr_20) = _metrics0(
-            top_k,
+            ranker_top_k,
             new_catalog_size,
             &new_pos_test_df,
             &new_movie_tiers_df,
@@ -805,7 +810,7 @@ mod post_training_analysis {
         ).expect(&format!("{} failed", tag_retr_20));
 
         let (res_ranker_20, concl_ranker_20) = _metrics0(
-            top_k,
+            ranker_top_k,
             new_catalog_size,
             &new_pos_test_df,
             &new_movie_tiers_df,
@@ -941,9 +946,7 @@ mod post_training_analysis {
     ///
     /// returns: Result<(Vec<i32, Global>, Vec<i32, Global>, Vec<f32, Global>), Box<dyn Error+Send+Sync, Global>>
     ///     (original_user_ids, new_user_ids, timestamps, ann.candidate_ids, ann.user_embeddings)
-    async fn get_cold_start_users(harness: &TestHarness,
-        query_model_version:Option<VersionChoice>, ranker_model_version:Option<VersionChoice>,
-        reranker_model_version:Option<VersionChoice>)
+    async fn get_cold_start_users(harness: &TestHarness)
         -> Result<(Vec<i32>, Vec<i32>, Vec<i64>, Vec<i32>, Vec<f32>), Box<dyn std::error::Error + Send + Sync>> {
 
         let num_per_tier: usize = 167; // 167 * 3 tiers = 501 total
@@ -1104,7 +1107,7 @@ mod post_training_analysis {
         for i0 in (0..n_cold_users).step_by(ranker_batch_size) {
             let i1 = std::cmp::min(i0 + ranker_batch_size, n_cold_users);
 
-            let mut ranked_movies: RankedMovies = harness
+            let mut ranked_movies: RankerResponse = harness
                 .orchestrator
                 ._make_ranker_request_single_batch_impl(
                     &new_user_ids[i0..i1],
@@ -1261,13 +1264,11 @@ mod post_training_analysis {
 
     async fn contextual_hubness(
         harness: &TestHarness,
-        query_model_version: Option<VersionChoice>,
-        ranker_model_version: Option<VersionChoice>,
-        reranker_model_version: Option<VersionChoice>,
         ranker_metadata: &Arc<RankerModelMetadata>,
         reranker_metadata: &Arc<RerankerModelMetadata>,
-        _num_candidates: usize,
-        top_k: usize,
+        num_candidates: usize,
+        ranker_top_k : usize,
+        reranker_top_k : usize,
         user_ids: &[i32],
         timestamps: &[i64],
         parquet_output_dir: &str,
@@ -1283,23 +1284,25 @@ mod post_training_analysis {
             .get_users_request(
                 user_ids,
                 timestamps,
-                query_model_version.clone(),
-                ranker_model_version.clone(),
-                reranker_model_version.clone(),
+                Some(harness.query_version_num),
+                Some(harness.ranker_version_num),
+                Some(harness.reranker_version_num),
+                Some(num_candidates),
+                Some(ranker_top_k),
+                Some(reranker_top_k)
             )
             .await?;
 
-        let mut users_request = tonic_req.into_inner();
-        users_request.k = Some(top_k as u32);
+        let users_request = tonic_req.into_inner();
 
-        let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> = harness
+        let results: Result<Response<RankerResponse>, tonic::Status> = harness
             .orchestrator
-            .predict_rank_diagnostic(Request::new(users_request))
+            .predict_rank(Request::new(users_request))
             .await;
 
         let response_inner = results?.into_inner();
+        let returned_k = response_inner.cand_reprs.len() / response_inner.user_reprs.len();
 
-        let returned_k = response_inner.k as usize;
         let eval_k = top_k.min(returned_k);
         assert!(eval_k > 0, "contextual_hubness requires eval_k > 0");
 
@@ -1467,7 +1470,8 @@ mod post_training_analysis {
         harness: &TestHarness,
         ranker_metadata: &Arc<RankerModelMetadata>,
         num_candidates: usize,
-        top_k: usize,
+        ranker_top_k: usize,
+        reranker_top_k: usize,
         user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...] for tier being movie_tiers 0, 1, 2
         user_ids: &[i32],            // shape: (n_users)
         user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -1502,10 +1506,10 @@ mod post_training_analysis {
             format!("{} failed for tag1", keyword).as_str());
         println!("have results1");
 
-        let tag2 = format!("retrieval_ann_{}", top_k);
+        let tag2 = format!("retrieval_ann_{}", ranker_top_k);
         let result2 = //tokio::task::spawn_blocking(move || {
             metric_func(
-                top_k,
+                ranker_top_k,
                 ranker_metadata.num_catalog_movies,
                 harness,
                 user_gt_counts,
@@ -1529,10 +1533,10 @@ mod post_training_analysis {
         //let n_users = user_ids.len();
 
 
-        let tag3 = format!("ranker_{}", top_k);
+        let tag3 = format!("ranker_{}", ranker_top_k);
         let result3 = //tokio::task::spawn_blocking(move || {
             metric_func(
-                top_k,
+                ranker_top_k,
                 ranker_metadata.num_catalog_movies,
                 harness,
                 user_gt_counts,
@@ -2087,7 +2091,7 @@ mod post_training_analysis {
         println!("Calculating Intra-list diversity...");
 
         let (movie_embeddings, movie_id_offset_to_0) : (Vec<f32>, usize) = harness.orchestrator._get_movies_embedding_catalog();
-        let embed_len = harness.embed_len;
+        let embed_len = harness.tower_embed_len;
 
         let intralist_diversity_scores: Vec<f64> = slates.par_iter().map(|slate| {
             let mut total_distance = 0.0;
@@ -2239,7 +2243,7 @@ mod post_training_analysis {
         let n_users = user_ids.len();
 
         let (movie_embeddings, movie_id_offset_to_0) : (Vec<f32>, usize) = harness.orchestrator._get_movies_embedding_catalog();
-        let embed_len = harness.embed_len;
+        let embed_len = harness.tower_embed_len;
 
         // =================================================================
         // CALCULATE GLOBAL USER CENTROID
@@ -3537,8 +3541,8 @@ mod post_training_analysis {
         ).await.expect("error while forming UsersRequest");
 
         // returns harness.orchestrator.top_k results.  handles batching.
-        let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> =
-            harness.orchestrator.predict_rank_diagnostic(tonic_req).await;
+        let results: Result<Response<RankerResponse>, tonic::Status> =
+            harness.orchestrator.predict_rank(tonic_req).await;
 
         let response_inner = results
             .expect("Error while getting diagnostic predictions fromranker").into_inner();

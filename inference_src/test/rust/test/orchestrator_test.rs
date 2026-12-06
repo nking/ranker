@@ -9,16 +9,29 @@ pub mod helper {
 use inference_engine::app_config::AppConfig;
 use inference_engine::orchestrator::Orchestrator;
 use helper::{get_train_val_test_liked_uris, DataSize, get_most_frequent_users};
-use crate::helper::get_tiny_config_json_uri;
+use inference_engine::movie_db::MovieDb;
+use inference_engine::recommended_movies::{build_recommended_movies, RecommendedMovies};
+use inference_engine::tensorflow::serving::model_spec::VersionChoice;
+use crate::helper::{get_recommended_movies_uris, get_tiny_config_json_uri};
 
 struct TestHarness {
     orchestrator: Orchestrator,
     test_uris: Vec<String>,
     ratings_uris: Vec<String>,
+    ratings_uris_disliked: Vec<String>,
+    all_movie_ids: Vec<i32>,
+    recommended_movies: RecommendedMovies,
+    q_ver: i64,
+    r_ver: i64,
+    rr_ver: i64,
 }
 
 impl TestHarness {
     async fn new() -> Self {
+        let q_ver = 1;
+        let r_ver = 1;
+        let rr_ver = 1;
+
         println!("\n[SETUP]: Initializing test resource...");
         let config_path = get_tiny_config_json_uri().to_string();
         let config = AppConfig::load_from_file(&config_path)
@@ -47,6 +60,8 @@ impl TestHarness {
             ratings_map.get("test_liked").unwrap().clone(),
         ];
 
+        let movie_db: MovieDb = MovieDb::new(&config.movies_path).unwrap();
+
         let orchestrator = Orchestrator::new(
             query_uri,
             ranker_uri,
@@ -73,8 +88,32 @@ impl TestHarness {
             ratings_map.get("val_disliked").unwrap().clone(),
         ];
 
+        let ratings_uris_disliked: Vec<String> = vec![
+            ratings_map.get("train_disliked").unwrap().clone(),
+            ratings_map.get("val_disliked").unwrap().clone(),
+        ];
+
+        let (movies_rec_uri, movies_rec_ts_uri) = get_recommended_movies_uris(
+            q_ver as i32);
+        let query_model_version = Some(VersionChoice::Version(q_ver as i64));
+
+        let query_metadata = orchestrator
+            .get_or_fetch_query_metadata(query_model_version)
+            .await
+            .expect("Error while getting query metadata");
+
+        let num_users: usize = query_metadata.num_catalog_users;
+        let recs = build_recommended_movies(num_users, &movies_rec_uri,
+            &movies_rec_ts_uri).await;
+
         Self {
-            orchestrator: orchestrator, test_uris: test_ratings_uris, ratings_uris: ratings_uris
+            orchestrator: orchestrator, test_uris: test_ratings_uris, ratings_uris: ratings_uris,
+            ratings_uris_disliked: ratings_uris_disliked,
+            all_movie_ids : movie_db.get_all_movie_ids(),
+            recommended_movies: recs,
+            q_ver: q_ver,
+            r_ver: r_ver,
+            rr_ver: rr_ver
         }
     }
 }
@@ -88,6 +127,7 @@ impl Drop for TestHarness {
 
 #[cfg(test)]
 mod orchestrator_tests {
+    use std::sync::Arc;
     use polars::prelude::LazyFrame;
     use rustc_hash::FxHashMap;
     // Bring everything from the outer scope (TestHarness, helper functions, etc.) into the test module
@@ -95,10 +135,11 @@ mod orchestrator_tests {
 
     //bring the gRPC trait into scope so its methods (.predict) are visible
     use inference_engine::pb::recommender_service_server::RecommenderService;
-    use inference_engine::pb::{CandidatesResponse, RankerResponse, UsersRequest};
-    use tonic::{Request, Response};
+    use inference_engine::pb::{CandidatesResponse, RankerResponse, RerankerResponse, UsersRequest};
+    use tonic::{Request, Response, Status};
+    use inference_engine::hard_negative_sampling::{HardNegativeSamplingTransform, SamplingStrategy};
     use inference_engine::tensorflow::serving::model_spec::VersionChoice;
-    use inference_engine::user_history::{_testable_build_map_async, UserMapEntry};
+    use inference_engine::user_history::{_testable_build_map_async, UserMapEntry, build_user_history};
     use crate::helper::{get_unique_user_and_first_timestamp, load_and_concat_parquet};
 
     #[tokio::test(flavor = "multi_thread")]
@@ -106,7 +147,7 @@ mod orchestrator_tests {
         // Setup runs here
         let harness = TestHarness::new().await;
 
-        //let _ = small(&harness).await;
+        let _ = small(&harness).await;
         let _ = larger(&harness).await;
 
         Ok(())
@@ -119,9 +160,9 @@ mod orchestrator_tests {
         //approx_nearest_neighbors
         // ranks_only
 
-        let q_ver = 1;
-        let r_ver = 1;
-        let rr_ver = 1;
+        let q_ver = harness.q_ver;
+        let r_ver = harness.r_ver;
+        let rr_ver = harness.rr_ver;
 
         let query_model_version = Some(VersionChoice::Version(q_ver));
         let ranker_model_version = Some(VersionChoice::Version(r_ver));
@@ -163,8 +204,6 @@ mod orchestrator_tests {
         assert_eq!(ranker_response.scores.len(), n_users * ranker_metadata.top_k);
         assert_eq!(ranker_response.movie_ids.len(), n_users * ranker_metadata.top_k);
 
-        // ===========  approx_nearest_neighbors ====================
-
         let tonic_request: Request<UsersRequest>  =
             harness.orchestrator.get_users_request(&user_ids, &timestamps,
                Some(q_ver), Some(r_ver), Some(rr_ver),
@@ -178,12 +217,87 @@ mod orchestrator_tests {
         assert!(results.is_ok(), "Neighbor neighbors failed: {:?}", results.is_err());
         let ann_res : CandidatesResponse = results.unwrap().into_inner();
 
-        let ann_movie_ids: Vec<i32> = ann_res.candidate_ids;
-
         assert_eq!(ann_res.user_ids.len(), n_users);
-        assert_eq!(ann_movie_ids.len(), n_users * num_candidates);
+        assert_eq!(ann_res.candidate_ids.len(), n_users * num_candidates);
 
-        // ===========  ranks_only ====================
+        let reranker_metadata =
+            harness.orchestrator.get_or_fetch_reranker_metadata(Some(rr_ver))
+                .await.expect("error fetching reranker metadata");
+
+        let reranker_response : RerankerResponse = harness.orchestrator._rerank_slices(
+            &user_ids, &timestamps,
+            &ann_res.user_embeddings,
+            &ann_res.candidate_ids,
+            None, None,
+            Some(r_ver),
+            Some(rr_ver),
+        ).await?;
+
+        assert_eq!(reranker_response.movie_ids.len(), n_users * reranker_metadata.eval_top_k);
+        assert_eq!(reranker_response.scores.len(), n_users * reranker_metadata.eval_top_k);
+        assert_eq!(reranker_response.reranked_indicators.len(), n_users);
+
+        let reranker_response : RerankerResponse = harness.orchestrator._make_reranker_request_single_batch(
+            &user_ids, &timestamps,
+            &ranker_response.movie_ids,
+            &ranker_response.scores,
+            &ranker_response.user_reprs,
+            &ranker_response.cand_reprs,
+            ranker_metadata.top_k,
+            Some(reranker_metadata.eval_top_k),
+            Some(rr_ver)
+        ).await?.into_inner();
+
+        assert_eq!(reranker_response.movie_ids.len(), n_users * reranker_metadata.eval_top_k);
+        assert_eq!(reranker_response.scores.len(), n_users * reranker_metadata.eval_top_k);
+        assert_eq!(reranker_response.reranked_indicators.len(), n_users);
+
+        let uris_disliked : Vec<&str> = harness.ratings_uris_disliked.iter().map(String::as_str).collect();
+        // ======= test the methods assoc with hard negative sampling =======
+        let user_history_disliked = build_user_history(
+            &uris_disliked, 2048).await;
+
+        let hard_negative_sampling = HardNegativeSamplingTransform::new(
+            harness.orchestrator._get_user_history(),
+            Arc::from(user_history_disliked),
+            harness.all_movie_ids.clone(),
+            harness.recommended_movies.clone(),
+            num_candidates,
+            // MixedHard builds the Type 1-4 hard-negative pool before Stage-2 selects the
+            // highest-scoring (hardest) negatives; WorstRecommended would pick easy negatives.
+            SamplingStrategy::MixedHard,
+        )?;
+
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let query_movie_ids: Vec<i32> = (0..n_users)
+            .map(|_| rng.random_range(6041..=9923))
+            .collect();
+
+        let candidates_resp = harness.orchestrator._hard_negative_candidates(
+            &users_request,
+            &query_movie_ids,
+            &hard_negative_sampling,
+            0).await?.into_inner();
+        assert_eq!(candidates_resp.user_ids.len(), n_users);
+        assert_eq!(candidates_resp.candidate_ids.len(), n_users * num_candidates);
+
+
+        let ranker_response = harness.orchestrator._negatives_diagnostic(
+            &users_request,
+            &query_movie_ids,
+            &hard_negative_sampling,
+            0
+        ).await?.into_inner();
+
+        let _k = ranker_response.cand_reprs.len()/ranker_response.user_reprs.len();
+        let _n_users = ranker_response.scores.len()/_k;
+
+        assert_eq!(_k, ranker_metadata.top_k);
+        assert_eq!(_n_users, n_users);
+        assert_eq!(ranker_response.scores.len(), n_users * ranker_metadata.top_k);
+        assert_eq!(ranker_response.movie_ids.len(), n_users * ranker_metadata.top_k);
+
         Ok(())
     }
 
@@ -198,9 +312,9 @@ mod orchestrator_tests {
         let user_ids = get_most_frequent_users(slice, n_users).unwrap();
         let tmp_timestamps : Vec<i64> = vec![2524608000; n_users]; // for year 2050
 
-        let q_ver = 1;
-        let r_ver = 1;
-        let rr_ver = 1;
+        let q_ver = harness.q_ver;
+        let r_ver = harness.r_ver;
+        let rr_ver = harness.rr_ver;
 
         let query_model_version = Some(VersionChoice::Version(q_ver));
         let ranker_model_version = Some(VersionChoice::Version(r_ver));

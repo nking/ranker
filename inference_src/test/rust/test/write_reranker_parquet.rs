@@ -215,7 +215,7 @@ mod write_reranker_parquet {
         HardNegativeSamplingTransform, SamplingStrategy,
     };
     use inference_engine::pb::recommender_service_server::RecommenderService;
-    use inference_engine::pb::{RankedMoviesAndRepr, UsersRequest};
+    use inference_engine::pb::{RankerResponse, UsersRequest};
 
     type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -355,8 +355,9 @@ mod write_reranker_parquet {
             let users_request: UsersRequest = tonic_request.into_inner();
 
             let predict_req = tonic::Request::new(users_request);
-            let results: Result<Response<RankedMoviesAndRepr>, tonic::Status> =
-                harness.orchestrator.predict_rank_diagnostic(predict_req).await;
+            let results: Result<Response<RankerResponse>, tonic::Status> =
+                harness.orchestrator.predict_rank(predict_req).await;
+
             assert!(results.is_ok(), "Prediction failed: {:?}", results.err());
             let rmar = results
                 .expect("Error receiving response from ranker diagnostic request")
@@ -639,13 +640,15 @@ mod write_reranker_parquet {
                 )
                 .await?;
 
+            let users_req = tonic_request.into_inner();
+
             // Distinct deterministic seed per chunk so every query gets an independent RNG stream
             let chunk_seed = seed.wrapping_add((chunk_idx * ranker_batch_size) as u64);
 
-            let ranked_movies_and_repr = harness
+            let ranked_movies_and_repr : RankerResponse = harness
                 .orchestrator
                 ._negatives_diagnostic(
-                    tonic_request,
+                    &users_req,
                     chunk_movies,
                     &hard_negative_sampling,
                     chunk_seed,
