@@ -579,6 +579,18 @@ fn build_triton_metadata_uri(
 
 /// Checks `{triton_models_uri}/{version}/{filename}` first; if not present on disk,
 /// falls back to `{triton_models_uri}/{filename}` (the layout emitted by `export.py`).
+/// returns paths to "training_hyperparameters.json" and "reranker_config.json"
+pub fn resolve_triton_metadata_uris(
+    triton_models_uri: &str,
+    model_version_num: i64,
+) -> (String, String) {
+
+    (resolve_triton_metadata_uri(triton_models_uri, model_version_num, "training_hyperparameters.json"),
+        resolve_triton_metadata_uri(triton_models_uri, model_version_num, "reranker_config.json"))
+}
+
+/// Checks `{triton_models_uri}/{version}/{filename}` first; if not present on disk,
+/// falls back to `{triton_models_uri}/{filename}` (the layout emitted by `export.py`).
 pub fn resolve_triton_metadata_uri(
     triton_models_uri: &str,
     model_version_num: i64,

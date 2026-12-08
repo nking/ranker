@@ -116,6 +116,10 @@ name = "query_model_metadata_tests"
 path = "../../test/rust/test/query_model_metadata_test.rs"
 
 [[test]]
+name = "reranker_model_metadata_tests"
+path = "../../test/rust/test/reranker_model_metadata_test.rs"
+
+[[test]]
 name = "app_runner_tests"
 path = "../../test/rust/test/app_runner_test.rs"
 

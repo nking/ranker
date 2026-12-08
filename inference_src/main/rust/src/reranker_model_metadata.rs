@@ -98,6 +98,20 @@ pub struct RerankerModelMetadata {
 
     #[arg(long, env = "RERANKER_PACKAGE_VERSION")]
     pub reranker_package_version: String,
+
+    #[arg(long, env = "QUANTIZE_MODE")]
+    pub quantize_mode: String,
+
+    #[arg(long, env = "EMB_TOKEN_ID")]
+    pub emb_token_id : usize,
+}
+
+#[derive(Deserialize)]
+struct SecondaryMetadata {
+    quantize_mode: String,
+    emb_token_id : usize,
+    ranker_emb_dim : usize,
+    include_ranker_embeddings: bool,
 }
 
 impl Default for RerankerModelMetadata {
@@ -127,16 +141,30 @@ impl Default for RerankerModelMetadata {
             max_prompt_history: 0,
             git_commit_hash: String::new(),
             reranker_package_version: String::new(),
+            quantize_mode: String::new(),
+            emb_token_id: 0
         }
     }
 }
 
 impl RerankerModelMetadata {
-    /// Loads the configuration from a given file path
-    pub fn load_from_file(path: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let file = File::open(path)?;
+    /// Loads the configuration from the "training_hyperparameters.json" and "reranker_config.json" paths.
+    pub fn load_from_files(hyperparameters_path: &str, config_path: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let file = File::open(hyperparameters_path)?;
         let reader = BufReader::new(file);
-        let config: RerankerModelMetadata = serde_json::from_reader(reader)?;
+        let mut config: RerankerModelMetadata = serde_json::from_reader(reader)?;
+
+        let extra: SecondaryMetadata =
+            serde_json::from_reader(BufReader::new(File::open(config_path)?))?;
+
+        config.quantize_mode = extra.quantize_mode;
+
+        config.include_ranker_embeddings = extra.include_ranker_embeddings;
+
+        config.ranker_emb_dim = extra.ranker_emb_dim;
+
+        config.emb_token_id = extra.emb_token_id;
+        
         Ok(config)
     }
 }

@@ -605,9 +605,12 @@ fn load_reranker_bundle(
     shared_movie_catalog: Arc<MovieCatalog>,
     movie_tiers_path: &str,
 ) -> Result<Arc<RerankerBundle>, BoxError> {
-    let metadata_uri =
-        util::resolve_triton_metadata_uri(models_path, version_num, "training_hyperparameters.json");
-    let metadata = Arc::new(RerankerModelMetadata::load_from_file(&metadata_uri)?);
+
+    let (hyperparam_uri, model_config_uri) =
+        util::resolve_triton_metadata_uris(models_path, version_num);
+
+    let metadata =
+        Arc::new(RerankerModelMetadata::load_from_files(&hyperparam_uri, &model_config_uri)?);
 
     let tokenizer = Arc::new(load_reranker_tokenizer(
         models_path,

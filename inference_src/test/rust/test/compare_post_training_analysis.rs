@@ -1,45 +1,141 @@
+//! ============================================================================
+//! Post-Training Model Comparison & Statistical Significance Suite
+//! (`compare_post_training_analysis.rs`)
+//! ============================================================================
+//!
+//! Offline A/B evaluation harness that compares two runs produced by
+//! `post_training_analysis.rs` — a Baseline (`Run A`) and a Candidate (`Run B`) —
+//! across summary JSONs, per-entity Parquet tables, and comparison charts.
+//!
+//! Funnel-Depth Awareness (`--analysis-type`):
+//!   - `auto` (default): Reads `analysis_metadata.json` (or falls back to Parquet
+//!     filenames) and compares up to the shared funnel depth of both runs.
+//!   - `stage1`:             Primary endpoint = `retrieval_ann_<cut_k>` (e.g. @20)
+//!   - `stage1-stage2`:      Primary endpoint = `ranker_<ranker_k>` (e.g. @20)
+//!   - `stage1-stage2-stage3`: Primary endpoint = `reranker_<reranker_k>` (e.g. @5)
+//!
+//! Execution Pipeline:
+//!   [1/4] Summary JSON Diffs: Compares scalar metrics, Lorenz curve shifts,
+//!         data-shift EMDs, and side-by-side per-run conclusions.
+//!   [2/4] Paired Significance Tests: Inner-joins per-user (`user_id`) and
+//!         per-item (`movie_id`) Parquet tables, running both a parametric
+//!         paired Student's t-test and a non-parametric Wilcoxon signed-rank
+//!         test globally and stratified by `user_tier` / `movie_tier`.
+//!   [3/4] Executive Synthesis & Business Value Scorecard: Verifies dataset split
+//!         parity, classifies statistically confirmed improvements/regressions,
+//!         scores 6 (or 7 with Stage-3) business pillars, and issues a promotion
+//!         verdict.
+//!   [4/4] Comparison Graphics: Renders native `plotters` PNGs for the primary
+//!         endpoint and hypersphere geometry.
+//!
+//! ----------------------------------------------------------------------------
+//! SUMMARY OF GENERATED OUTPUTS & FIGURES (`--output-dir`)
+//! ----------------------------------------------------------------------------
+//! JSON Reports:
+//!   - `summary_metrics.json`
+//!       * `metadata`: Resolved `analysis_type`, `primary_endpoint_tag/k`,
+//!         detected `funnel_ks`, run paths/labels, `analysis_metadata`, `alpha`.
+//!       * `summary_json_comparisons`: File-by-file scalar diffs (`baseline_a`,
+//!         `candidate_b`, `abs_diff`, `rel_diff_pct`, `polarity`, `status`) and
+//!         Lorenz shift summaries.
+//!       * `paired_parquet_significance_tests`: Per-Parquet matched entity counts
+//!         plus global and tier-strat
+//!
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use clap::Parser;
-use plotters::prelude::{BitMapBackend, ChartBuilder, LineSeries, PathElement, RGBColor, BLACK, WHITE, Color, Rectangle, IntoDrawingArea, IntoFont};
+
+use clap::{Parser, ValueEnum};
+use plotters::prelude::{
+    BitMapBackend, ChartBuilder, Color, IntoDrawingArea, IntoFont, LineSeries, PathElement,
+    RGBColor, Rectangle, BLACK, WHITE,
+};
 use polars::prelude::*;
-//use plotters::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub mod helper {
-    // Tell Rust to literally include the code from helper.rs here
+    // Include helper functions directly
     include!("helper.rs");
     include!("helper_users.rs");
 }
-use helper::{ensure_plotters_font_registered};
+use helper::ensure_plotters_font_registered;
 
-/// Command-line arguments for comparing two post-training analysis runs
+/// Funnel depth / model stages to compare.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompareAnalysisType {
+    /// Auto-detect from `analysis_metadata.json` (or fallback to parquet filenames).
+    Auto,
+    /// Compare Stage-1 retrieval only (TwoTowerDNN + ANN).
+    Stage1,
+    /// Compare Stage-1 retrieval + Stage-2 GATv2 ranker.
+    Stage1Stage2,
+    /// Compare Stage-1 retrieval + Stage-2 GATv2 ranker + Stage-3 Qwen2.5 reranker.
+    Stage1Stage2Stage3,
+}
+
+impl CompareAnalysisType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            CompareAnalysisType::Auto => "Auto",
+            CompareAnalysisType::Stage1 => "Stage1",
+            CompareAnalysisType::Stage1Stage2 => "Stage1Stage2",
+            CompareAnalysisType::Stage1Stage2Stage3 => "Stage1Stage2Stage3",
+        }
+    }
+
+    fn from_meta_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "Stage1" => Some(CompareAnalysisType::Stage1),
+            "Stage1Stage2" => Some(CompareAnalysisType::Stage1Stage2),
+            "Stage1Stage2Stage3" => Some(CompareAnalysisType::Stage1Stage2Stage3),
+            _ => None,
+        }
+    }
+
+    fn depth(&self) -> u8 {
+        match self {
+            CompareAnalysisType::Auto => 0,
+            CompareAnalysisType::Stage1 => 1,
+            CompareAnalysisType::Stage1Stage2 => 2,
+            CompareAnalysisType::Stage1Stage2Stage3 => 3,
+        }
+    }
+
+    fn from_depth(d: u8) -> Self {
+        match d {
+            1 => CompareAnalysisType::Stage1,
+            2 => CompareAnalysisType::Stage1Stage2,
+            _ => CompareAnalysisType::Stage1Stage2Stage3,
+        }
+    }
+}
+
+/// Command-line arguments for comparing two post-training analysis runs.
 #[derive(Parser, Debug, Clone)]
 #[command(name = "compare-post-training-runs")]
 #[command(about = "Compares summary JSONs and runs paired t-tests & Wilcoxon signed-rank tests on Parquet outputs")]
 pub struct CompareArgs {
-    /// Path to Baseline (Run A) summary_output_dir (e.g. post_training_analysis_q01_r01)
+    /// Path to Baseline (Run A) summary_output_dir (e.g. post_training_analysis_q01_r01_rr01)
     #[arg(long)]
     pub summary_dir_a: PathBuf,
 
-    /// Path to Baseline (Run A) parquet_output_dir (e.g. parquet_metrics_q01_r01)
+    /// Path to Baseline (Run A) parquet_output_dir (e.g. parquet_metrics_q01_r01_rr01)
     #[arg(long)]
     pub parquet_dir_a: PathBuf,
 
-    /// Path to Candidate (Run B) summary_output_dir (e.g. post_training_analysis_q02_r02)
+    /// Path to Candidate (Run B) summary_output_dir (e.g. post_training_analysis_q01_r01_rr02)
     #[arg(long)]
     pub summary_dir_b: PathBuf,
 
-    /// Path to Candidate (Run B) parquet_output_dir (e.g. parquet_metrics_q02_r02)
+    /// Path to Candidate (Run B) parquet_output_dir (e.g. parquet_metrics_q01_r01_rr02)
     #[arg(long)]
     pub parquet_dir_b: PathBuf,
 
-    /// Directory where summary_metrics.json and summary_conclusions.json will be written
+    /// Directory where summary_metrics.json, summary_conclusions.json, and charts will be written
     #[arg(long)]
     pub output_dir: PathBuf,
 
@@ -54,6 +150,18 @@ pub struct CompareArgs {
     /// Significance threshold alpha for paired t-test and Wilcoxon test
     #[arg(long, default_value_t = 0.05)]
     pub alpha: f64,
+
+    /// Funnel depth to compare: auto, stage1, stage1-stage2, or stage1-stage2-stage3
+    #[arg(long, value_enum, default_value_t = CompareAnalysisType::Auto)]
+    pub analysis_type: CompareAnalysisType,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct FunnelKs {
+    pub retrieval_full_k: usize,
+    pub retrieval_cut_k: usize,
+    pub ranker_k: Option<usize>,
+    pub reranker_k: Option<usize>,
 }
 
 // ==============================================================================
@@ -94,7 +202,14 @@ const PARQUET_TEST_SPECS: &[ParquetTestSpec] = &[
     ParquetTestSpec {
         prefix: "popularity_bias_k_",
         join_key: "user_id",
-        columns: &["rec_mean_pop", "pop_bias_delta", "abs_pop_bias_delta"],
+        columns: &[
+            "rec_mean_pop",
+            "pop_bias_delta",
+            "abs_pop_bias_delta",
+            "retrieved_log_pop",
+            "delta_log_pop",
+            "abs_delta_log_pop",
+        ],
     },
     ParquetTestSpec {
         prefix: "diversity_metrics_k_",
@@ -127,20 +242,63 @@ const PARQUET_TEST_SPECS: &[ParquetTestSpec] = &[
         columns: &["overlap_at_k", "spearman_rho"],
     },
     ParquetTestSpec {
+        prefix: "reranker_lift_k_",
+        join_key: "user_id",
+        columns: &[
+            "s2_ndcg",
+            "rr_ndcg",
+            "ndcg_delta",
+            "s2_mrr",
+            "rr_mrr",
+            "mrr_delta",
+            "win",
+            "loss",
+            "reranked_indicator",
+        ],
+    },
+    ParquetTestSpec {
         prefix: "item_frequencies_top_",
         join_key: "movie_id",
         columns: &["retrieval_count"],
+    },
+    ParquetTestSpec {
+        prefix: "user_embedding_hubness_",
+        join_key: "user_id",
+        columns: &["user_uniformity_potential", "user_pos_alignment"],
+    },
+    ParquetTestSpec {
+        prefix: "movie_embedding_hubness_",
+        join_key: "movie_id",
+        columns: &[
+            "movie_uniformity_potential",
+            "movie_knn_hubness_k20",
+            "movie_pos_alignment",
+        ],
     },
 ];
 
 /// Returns +1 if higher is better, -1 if lower is better, 0 if neutral/diagnostic.
 fn infer_polarity(metric_name: &str) -> i32 {
     let lower = metric_name.to_lowercase();
-    if lower.contains("random")
+    if lower.contains("expected_random")
+        || lower.contains("mean_random")
+        || lower.contains("std_random")
+        || lower.contains("ild_random_baseline")
         || lower.contains("n_samples")
+        || lower.contains("n_users_")
+        || lower == "n_users"
+        || lower == "n_movies"
         || lower.contains("hist_mean")
+        || lower.contains("ground_truth_log_pop")
+        || lower.contains("alignment_n_pairs")
+        || lower.contains("_emd_")
+        || lower.ends_with("_counts")
+        || lower.starts_with("p_y_")
+        || lower.contains("movie_knn_hubness")
+        || lower.contains("hubness_item_k20_mean_movie_tier")
         || lower.contains("n_unique_entities")
         || lower.contains("n_multi_occurrence_entities")
+        || lower.contains("reranked_indicator")
     {
         return 0;
     }
@@ -152,14 +310,24 @@ fn infer_polarity(metric_name: &str) -> i32 {
         "mrr",
         "rr_global",
         "rr_tier",
+        "net_win",
+        "win_rate",
         "coverage",
+        "uniformity_entropy",
+        "effective_catalog_size",
         "bottom_80_share",
         "interlist_diversity",
         "intralist_diversity",
+        "ild_diversity_ratio",
+        "user_top1_movie_sim",
+        "user_top15_movie_sim",
         "mean_resultant_length",
         "vmf_kappa",
         "pct_high_fidelity",
     ];
+    if lower == "win" {
+        return 1;
+    }
     for k in positive_keys {
         if lower.contains(k) {
             return 1;
@@ -170,6 +338,26 @@ fn infer_polarity(metric_name: &str) -> i32 {
         "gini",
         "top_10_share",
         "abs_pop_bias_delta",
+        "abs_delta_log_pop",
+        "mean_jaccard_similarity",
+        "jaccard_multiplier_vs_random",
+        "modality_gap_l2",
+        "uniformity_global",
+        "uniformity_movie_tier",
+        "uniformity_user_tier",
+        "uniformity_potential",
+        "movie_potential_mean",
+        "alignment_global",
+        "alignment_user_tier",
+        "alignment_movie_tier",
+        "user_pos_alignment",
+        "movie_pos_alignment",
+        "antihub_pct",
+        "max_count",
+        "hubness_item_k20_skewness",
+        "loss_rate",
+        "cold_start_fallback_rate",
+        "ms_per_query",
         "hubness_skewness",
         "hubness_max_nk",
         "hubness_centroid_corr",
@@ -192,6 +380,9 @@ fn infer_polarity(metric_name: &str) -> i32 {
         "robust_mad_angle_deg",
         "pct_context_polysemous",
     ];
+    if lower == "loss" {
+        return -1;
+    }
     for k in negative_keys {
         if lower.contains(k) {
             return -1;
@@ -201,7 +392,10 @@ fn infer_polarity(metric_name: &str) -> i32 {
     0
 }
 
-#[inline]
+// ==============================================================================
+// PURE-RUST STATISTICAL DISTRIBUTIONS (Student's t & Normal/Wilcoxon)
+// ==============================================================================
+
 fn clean_f64(val: f64) -> Option<f64> {
     if val.is_finite() {
         Some(val)
@@ -209,10 +403,6 @@ fn clean_f64(val: f64) -> Option<f64> {
         None
     }
 }
-
-// ==============================================================================
-// PURE-RUST STATISTICAL DISTRIBUTIONS (Student's t & Normal/Wilcoxon)
-// ==============================================================================
 
 /// Complementary error function erfc(x) via Abramowitz & Stegun / Chebyshev approximation
 fn erfc_approx(x: f64) -> f64 {
@@ -413,6 +603,219 @@ fn wilcoxon_signed_rank_test(diffs: &[f64]) -> (f64, f64, usize) {
 }
 
 // ==============================================================================
+// ANALYSIS TYPE & FUNNEL DETECTION
+// ==============================================================================
+
+fn read_analysis_metadata(summary_dir: &Path) -> Option<Value> {
+    let p = summary_dir.join("analysis_metadata.json");
+    if !p.is_file() {
+        return None;
+    }
+    let file = File::open(p).ok()?;
+    serde_json::from_reader(BufReader::new(file)).ok()
+}
+
+fn infer_analysis_type_from_parquets(parquet_dir: &Path) -> CompareAnalysisType {
+    let Ok(files) = list_files_with_ext(parquet_dir, "parquet") else {
+        return CompareAnalysisType::Stage1Stage2;
+    };
+    let has_reranker = files
+        .keys()
+        .any(|f| f.contains("_reranker_") || f.starts_with("reranker_lift_k_"));
+    if has_reranker {
+        return CompareAnalysisType::Stage1Stage2Stage3;
+    }
+    let has_ranker = files
+        .keys()
+        .any(|f| f.contains("_ranker_") || f.starts_with("contextual_hubness_"));
+    if has_ranker {
+        CompareAnalysisType::Stage1Stage2
+    } else {
+        CompareAnalysisType::Stage1
+    }
+}
+
+fn resolve_analysis_type(
+    requested: CompareAnalysisType,
+    summary_dir_a: &Path,
+    parquet_dir_a: &Path,
+    summary_dir_b: &Path,
+    parquet_dir_b: &Path,
+) -> (CompareAnalysisType, Option<Value>, Option<Value>) {
+    let meta_a = read_analysis_metadata(summary_dir_a);
+    let meta_b = read_analysis_metadata(summary_dir_b);
+
+    let type_a = meta_a
+        .as_ref()
+        .and_then(|m| m.get("analysis_type"))
+        .and_then(|v| v.as_str())
+        .and_then(CompareAnalysisType::from_meta_str)
+        .unwrap_or_else(|| infer_analysis_type_from_parquets(parquet_dir_a));
+
+    let type_b = meta_b
+        .as_ref()
+        .and_then(|m| m.get("analysis_type"))
+        .and_then(|v| v.as_str())
+        .and_then(CompareAnalysisType::from_meta_str)
+        .unwrap_or_else(|| infer_analysis_type_from_parquets(parquet_dir_b));
+
+    let shared_depth = type_a.depth().min(type_b.depth()).max(1);
+    let resolved = match requested {
+        CompareAnalysisType::Auto => {
+            if type_a != type_b {
+                eprintln!(
+                    "[Compare] WARNING: Run A is {:?} while Run B is {:?}; comparing up to shared depth {:?}.",
+                    type_a,
+                    type_b,
+                    CompareAnalysisType::from_depth(shared_depth)
+                );
+            }
+            CompareAnalysisType::from_depth(shared_depth)
+        }
+        explicit => {
+            if explicit.depth() > shared_depth {
+                eprintln!(
+                    "[Compare] WARNING: Requested {:?} exceeds available artifacts (A={:?}, B={:?}); clamping to {:?}.",
+                    explicit,
+                    type_a,
+                    type_b,
+                    CompareAnalysisType::from_depth(shared_depth)
+                );
+                CompareAnalysisType::from_depth(shared_depth)
+            } else {
+                explicit
+            }
+        }
+    };
+
+    (resolved, meta_a, meta_b)
+}
+
+/// Returns true if a parquet filename belongs to the active `analysis_type` funnel depth.
+fn parquet_allowed_for_analysis_type(fname: &str, analysis_type: CompareAnalysisType) -> bool {
+    let is_stage3_file = fname.contains("_reranker_")
+        || fname.ends_with("_reranker.parquet")
+        || fname.starts_with("reranker_lift_k_");
+    let is_stage2_file = fname.contains("_ranker_")
+        || fname.contains("_gatv2")
+        || fname.starts_with("contextual_hubness_")
+        || fname.starts_with("rank_agreement_k_");
+
+    match analysis_type {
+        CompareAnalysisType::Stage1 => !is_stage2_file && !is_stage3_file,
+        CompareAnalysisType::Stage1Stage2 => !is_stage3_file,
+        CompareAnalysisType::Stage1Stage2Stage3 | CompareAnalysisType::Auto => true,
+    }
+}
+
+/// Returns true if a JSON tag block belongs to the active `analysis_type` funnel depth.
+fn tag_allowed_for_analysis_type(tag: &str, analysis_type: CompareAnalysisType) -> bool {
+    let is_s3 = tag.starts_with("reranker_");
+    let is_s2 = tag.starts_with("ranker_") || tag.starts_with("GATv2_") || tag == "gatv2";
+    match analysis_type {
+        CompareAnalysisType::Stage1 => !is_s2 && !is_s3,
+        CompareAnalysisType::Stage1Stage2 => !is_s3,
+        CompareAnalysisType::Stage1Stage2Stage3 | CompareAnalysisType::Auto => true,
+    }
+}
+
+fn detect_funnel_ks(
+    analysis_type: CompareAnalysisType,
+    meta_a: Option<&Value>,
+    meta_b: Option<&Value>,
+    parquet_stats: &BTreeMap<String, ParquetFileComparison>,
+) -> FunnelKs {
+    let meta_ref = meta_a.or(meta_b);
+    let meta_num_cands = meta_ref
+        .and_then(|m| m.get("num_candidates"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let meta_ranker_k = meta_ref
+        .and_then(|m| m.get("ranker_top_k"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+    let meta_reranker_k = meta_ref
+        .and_then(|m| m.get("reranker_top_k"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize);
+
+    let mut retrieval_ks = Vec::new();
+    let mut ranker_ks = Vec::new();
+    let mut reranker_ks = Vec::new();
+
+    for fname in parquet_stats.keys() {
+        if let Some(rest) = fname.strip_prefix("stratified_metrics_top_") {
+            if let Some((k_str, tail)) = rest.split_once('_') {
+                if let Ok(k) = k_str.parse::<usize>() {
+                    if tail == format!("reranker_{}.parquet", k) {
+                        reranker_ks.push(k);
+                    } else if tail == format!("ranker_{}.parquet", k) {
+                        ranker_ks.push(k);
+                    } else if tail == format!("retrieval_ann_{}.parquet", k) {
+                        retrieval_ks.push(k);
+                    }
+                }
+            }
+        }
+    }
+
+    retrieval_ks.sort_unstable();
+    retrieval_ks.dedup();
+    ranker_ks.sort_unstable();
+    ranker_ks.dedup();
+    reranker_ks.sort_unstable();
+    reranker_ks.dedup();
+
+    let retrieval_full_k = meta_num_cands
+        .or_else(|| retrieval_ks.last().copied())
+        .unwrap_or(100);
+
+    let reranker_k = if analysis_type == CompareAnalysisType::Stage1Stage2Stage3 {
+        meta_reranker_k.or_else(|| reranker_ks.first().copied()).or(Some(5))
+    } else {
+        None
+    };
+
+    // Ranker K is the Stage-2 cutoff (e.g. 20, distinct from reranker_k=5)
+    let ranker_k_inferred = meta_ranker_k.or_else(|| {
+        if ranker_ks.contains(&20) {
+            Some(20)
+        } else {
+            ranker_ks
+                .iter()
+                .copied()
+                .rev()
+                .find(|&k| Some(k) != reranker_k)
+                .or_else(|| ranker_ks.last().copied())
+        }
+    });
+
+    let ranker_k = if analysis_type.depth() >= 2 {
+        ranker_k_inferred.or(Some(20))
+    } else {
+        None
+    };
+
+    // For Stage-1-only runs, pick the smaller retrieval cutoff (e.g. 20) as primary slate cutoff
+    let retrieval_cut_k = ranker_k_inferred
+        .or_else(|| {
+            retrieval_ks
+                .iter()
+                .copied()
+                .find(|&k| k < retrieval_full_k)
+                .or_else(|| retrieval_ks.first().copied())
+        })
+        .unwrap_or(20);
+
+    FunnelKs {
+        retrieval_full_k,
+        retrieval_cut_k,
+        ranker_k,
+        reranker_k,
+    }
+}
+
+// ==============================================================================
 // PART 1: SUMMARY JSON COMPARISON
 // ==============================================================================
 
@@ -477,7 +880,10 @@ fn compare_scalar_maps(
     out
 }
 
-fn list_files_with_ext(dir: &Path, ext: &str) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error + Send + Sync>> {
+fn list_files_with_ext(
+    dir: &Path,
+    ext: &str,
+) -> Result<BTreeMap<String, PathBuf>, Box<dyn Error + Send + Sync>> {
     let mut map = BTreeMap::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
@@ -494,6 +900,7 @@ fn list_files_with_ext(dir: &Path, ext: &str) -> Result<BTreeMap<String, PathBuf
 pub fn compare_summary_dirs(
     summary_dir_a: &Path,
     summary_dir_b: &Path,
+    analysis_type: CompareAnalysisType,
 ) -> Result<(BTreeMap<String, Value>, BTreeMap<String, Value>), Box<dyn Error + Send + Sync>> {
     let files_a = list_files_with_ext(summary_dir_a, "json")?;
     let files_b = list_files_with_ext(summary_dir_b, "json")?;
@@ -502,10 +909,24 @@ pub fn compare_summary_dirs(
     let mut run_conclusions = BTreeMap::new();
 
     for (fname, path_a) in &files_a {
-        // Skip consolidated rollup files generated by post_training_analysis or prior comparisons
-        if fname == "summary_metrics.json" {
+        if fname == "summary_metrics.json" || fname == "analysis_metadata.json" {
             continue;
         }
+        // Skip stage-specific summary files beyond the active analysis depth
+        if analysis_type == CompareAnalysisType::Stage1
+            && (fname.starts_with("contextual_hubness_")
+                || fname.starts_with("rank_agreement_")
+                || fname == "gatv2_spherical_fidelity.json"
+                || fname == "reranker_diagnostics.json")
+        {
+            continue;
+        }
+        if analysis_type == CompareAnalysisType::Stage1Stage2
+            && (fname == "reranker_diagnostics.json" || fname.ends_with("_reranker.json"))
+        {
+            continue;
+        }
+
         let Some(path_b) = files_b.get(fname) else {
             continue;
         };
@@ -543,13 +964,32 @@ pub fn compare_summary_dirs(
             continue;
         };
 
-        // Case 1: Top-level "metrics" and "automated_conclusions" (contextual_hubness, rank_agreement)
+        // Case 1: Top-level "metrics" and "automated_conclusions"
+        // (contextual_hubness, rank_agreement, reranker_diagnostics)
         if let (Some(m_a), Some(m_b)) = (
             obj_a.get("metrics").and_then(|v| v.as_object()),
             obj_b.get("metrics").and_then(|v| v.as_object()),
         ) {
             let cmp = compare_scalar_maps(m_a, m_b);
             summary_diffs.insert(fname.clone(), json!({ "default": cmp }));
+            run_conclusions.insert(
+                fname.clone(),
+                json!({
+                    "baseline_a": obj_a.get("automated_conclusions").cloned().unwrap_or_else(|| json!([])),
+                    "candidate_b": obj_b.get("automated_conclusions").cloned().unwrap_or_else(|| json!([])),
+                }),
+            );
+        }
+        // Case 1b: Flat top-level scalar metrics + automated_conclusions (e.g., data_shifts.json)
+        else if fname == "data_shifts.json"
+            || (obj_a.contains_key("automated_conclusions")
+                && !obj_a.contains_key("metrics")
+                && obj_a.values().any(|v| v.is_f64() || v.is_i64() || v.is_u64()))
+        {
+            let cmp = compare_scalar_maps(obj_a, obj_b);
+            if !cmp.is_empty() {
+                summary_diffs.insert(fname.clone(), json!({ "default": cmp }));
+            }
             run_conclusions.insert(
                 fname.clone(),
                 json!({
@@ -578,29 +1018,35 @@ pub fn compare_summary_dirs(
                 );
             }
         }
-        // Case 3: Tag-keyed blocks (retrieval_ann_100, retrieval_ann_20, ranker_20, cold_start_*, gatv2_spherical_fidelity)
+        // Case 3: Tag-keyed blocks (retrieval_ann_*, ranker_*, reranker_*, cold_start_*, spherical_fidelity)
         else {
             let mut file_diff = BTreeMap::new();
             let mut file_concl = BTreeMap::new();
 
             for (tag, block_a_val) in obj_a {
+                if !tag_allowed_for_analysis_type(tag, analysis_type) {
+                    continue;
+                }
                 let Some(block_b_val) = obj_b.get(tag) else {
                     continue;
                 };
-                if let (Some(block_a), Some(block_b)) = (block_a_val.as_object(), block_b_val.as_object()) {
+                if let (Some(block_a), Some(block_b)) =
+                    (block_a_val.as_object(), block_b_val.as_object())
+                {
                     if let (Some(m_a), Some(m_b)) = (
                         block_a.get("metrics").and_then(|v| v.as_object()),
                         block_b.get("metrics").and_then(|v| v.as_object()),
                     ) {
                         file_diff.insert(tag.clone(), compare_scalar_maps(m_a, m_b));
                     } else {
-                        // Direct scalar map inside the tag block (e.g. gatv2_spherical_fidelity.json)
                         let direct_cmp = compare_scalar_maps(block_a, block_b);
                         if !direct_cmp.is_empty() {
                             file_diff.insert(tag.clone(), direct_cmp);
                         }
                     }
-                    if block_a.contains_key("automated_conclusions") || block_b.contains_key("automated_conclusions") {
+                    if block_a.contains_key("automated_conclusions")
+                        || block_b.contains_key("automated_conclusions")
+                    {
                         file_concl.insert(
                             tag.clone(),
                             json!({
@@ -728,7 +1174,6 @@ pub fn run_paired_stats_on_series(
     };
 
     let (w_stat, w_pval, n_non_zero) = wilcoxon_signed_rank_test(&diffs);
-
     let is_f32_noise = n_non_zero == 0 || std_diff <= FLOAT32_DEADBAND;
 
     let (t_stat, t_pval, cohens_dz, ci_low, ci_high, w_pval_final) = if is_f32_noise {
@@ -803,6 +1248,7 @@ pub fn compare_parquet_dirs(
     parquet_dir_a: &Path,
     parquet_dir_b: &Path,
     alpha: f64,
+    analysis_type: CompareAnalysisType,
 ) -> Result<BTreeMap<String, ParquetFileComparison>, Box<dyn Error + Send + Sync>> {
     let files_a = list_files_with_ext(parquet_dir_a, "parquet")?;
     let files_b = list_files_with_ext(parquet_dir_b, "parquet")?;
@@ -810,6 +1256,9 @@ pub fn compare_parquet_dirs(
     let mut results = BTreeMap::new();
 
     for (fname, path_a) in &files_a {
+        if !parquet_allowed_for_analysis_type(fname, analysis_type) {
+            continue;
+        }
         let Some(path_b) = files_b.get(fname) else {
             continue;
         };
@@ -828,7 +1277,6 @@ pub fn compare_parquet_dirs(
             continue;
         }
 
-        // Explicitly alias Run B's metric columns to `{col}_b` so there are no suffix collisions
         let mut b_select_exprs = vec![col(join_key).cast(DataType::Int64)];
         for &c in spec.columns {
             if c == "abs_pop_bias_delta" {
@@ -838,6 +1286,17 @@ pub fn compare_parquet_dirs(
                             .cast(DataType::Float64)
                             .abs()
                             .alias("abs_pop_bias_delta_b"),
+                    );
+                }
+                continue;
+            }
+            if c == "abs_delta_log_pop" {
+                if schema_b.contains("delta_log_pop") {
+                    b_select_exprs.push(
+                        col("delta_log_pop")
+                            .cast(DataType::Float64)
+                            .abs()
+                            .alias("abs_delta_log_pop_b"),
                     );
                 }
                 continue;
@@ -867,6 +1326,14 @@ pub fn compare_parquet_dirs(
                     .alias("abs_pop_bias_delta"),
             );
         }
+        if schema_a.contains("delta_log_pop") {
+            a_with_cols.push(
+                col("delta_log_pop")
+                    .cast(DataType::Float64)
+                    .abs()
+                    .alias("abs_delta_log_pop"),
+            );
+        }
 
         let joined_df = df_a
             .lazy()
@@ -890,7 +1357,6 @@ pub fn compare_parquet_dirs(
             }
         }
 
-        // Stratified paired tests by user_tier or movie_tier if present
         let mut by_tier_map = BTreeMap::new();
         let tier_col_opt = if joined_df.schema().contains("user_tier") {
             Some("user_tier")
@@ -901,7 +1367,10 @@ pub fn compare_parquet_dirs(
         };
 
         if let Some(tier_col) = tier_col_opt {
-            let tier_series = joined_df.column(tier_col)?.as_materialized_series().cast(&DataType::Int32)?;
+            let tier_series = joined_df
+                .column(tier_col)?
+                .as_materialized_series()
+                .cast(&DataType::Int32)?;
             let tier_ca = tier_series.i32()?;
 
             for t in 0..=2 {
@@ -1039,6 +1508,7 @@ impl DimensionAccumulator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_summary_scalar(
         &mut self,
         context_label: &str,
@@ -1150,76 +1620,66 @@ impl DimensionAccumulator {
     }
 }
 
-fn detect_funnel_ks(parquet_stats: &BTreeMap<String, ParquetFileComparison>) -> (usize, usize) {
-    let mut ranker_ks = Vec::new();
-    let mut retrieval_ks = Vec::new();
-
-    for fname in parquet_stats.keys() {
-        if let Some(rest) = fname.strip_prefix("stratified_metrics_top_") {
-            if let Some((k_str, tail)) = rest.split_once('_') {
-                if let Ok(k) = k_str.parse::<usize>() {
-                    if tail == format!("ranker_{}.parquet", k) {
-                        ranker_ks.push(k);
-                    } else if tail == format!("retrieval_ann_{}.parquet", k) {
-                        retrieval_ks.push(k);
-                    }
-                }
-            }
+fn primary_endpoint_for_analysis(
+    analysis_type: CompareAnalysisType,
+    funnel: FunnelKs,
+) -> (usize, String, String) {
+    match analysis_type {
+        CompareAnalysisType::Stage1 => (
+            funnel.retrieval_cut_k,
+            format!("retrieval_ann_{}", funnel.retrieval_cut_k),
+            format!("Retriever@{}", funnel.retrieval_cut_k),
+        ),
+        CompareAnalysisType::Stage1Stage2 => {
+            let k = funnel.ranker_k.unwrap_or(funnel.retrieval_cut_k);
+            (k, format!("ranker_{}", k), format!("Ranker@{}", k))
+        }
+        CompareAnalysisType::Stage1Stage2Stage3 | CompareAnalysisType::Auto => {
+            let k = funnel.reranker_k.unwrap_or(5);
+            (k, format!("reranker_{}", k), format!("Reranker@{}", k))
         }
     }
-
-    ranker_ks.sort_unstable();
-    retrieval_ks.sort_unstable();
-
-    let ranker_k = if ranker_ks.contains(&20) {
-        20
-    } else {
-        ranker_ks.first().copied().unwrap_or(20)
-    };
-    let retrieval_k = if retrieval_ks.contains(&100) {
-        100
-    } else {
-        retrieval_ks.last().copied().unwrap_or(100)
-    };
-
-    if ranker_k == retrieval_k {
-        eprintln!(
-            "[Compare] WARNING: Detected ranker_k == retrieval_k == {}. Re-run post_training_analysis with eval_top_k=20 for a @{} -> @20 funnel.",
-            ranker_k, retrieval_k
-        );
-    }
-
-    (retrieval_k, ranker_k)
 }
 
 fn evaluate_business_value_scorecard(
+    analysis_type: CompareAnalysisType,
+    funnel: FunnelKs,
     label_a: &str,
     label_b: &str,
     parquet_stats: &BTreeMap<String, ParquetFileComparison>,
     summary_diffs: &BTreeMap<String, Value>,
 ) -> (Vec<BusinessDimensionSummary>, BTreeMap<String, String>, Vec<String>) {
-    let (ret_k, rnk_k) = detect_funnel_ks(parquet_stats);
+    let (primary_k, primary_tag, primary_lbl) =
+        primary_endpoint_for_analysis(analysis_type, funnel);
 
-    let rnk_tag = format!("ranker_{}", rnk_k);
-    let rnk_lbl = format!("Ranker@{}", rnk_k);
+    let ret_k = funnel.retrieval_full_k;
+    let ret_cut_k = funnel.retrieval_cut_k;
+    let rnk_k = funnel.ranker_k.unwrap_or(ret_cut_k);
+
     let ret_full_lbl = format!("Retriever@{}", ret_k);
-    let ret_cut_lbl = format!("Retriever@{}", rnk_k);
+    let ret_cut_lbl = format!("Retriever@{}", ret_cut_k);
+    let rnk_lbl = format!("Ranker@{}", rnk_k);
 
-    let f_rnk_strat = format!("stratified_metrics_top_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_primary_strat = format!("stratified_metrics_top_{}_{}.parquet", primary_k, primary_tag);
+    let f_primary_pop = format!("popularity_bias_k_{}_{}.parquet", primary_k, primary_tag);
+    let f_primary_div = format!("diversity_metrics_k_{}_{}.parquet", primary_k, primary_tag);
+    let f_primary_csm = format!(
+        "stratified_metrics_top_{}_{}_cold_start_movies.parquet",
+        primary_k, primary_tag
+    );
+    let f_primary_csu = format!(
+        "stratified_metrics_top_{}_{}_cold_start_users.parquet",
+        primary_k, primary_tag
+    );
+
     let f_ret_full = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
-    let f_ret_cut = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", rnk_k, rnk_k);
-    let f_pop_rnk = format!("popularity_bias_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
-    let f_div_rnk = format!("diversity_metrics_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
+    let f_ret_cut = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", ret_cut_k, ret_cut_k);
+    let f_rnk_strat = format!("stratified_metrics_top_{}_ranker_{}.parquet", rnk_k, rnk_k);
     let f_div_ret = format!("diversity_metrics_k_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
-    let f_csm_rnk = format!("stratified_metrics_top_{}_ranker_{}_cold_start_movies.parquet", rnk_k, rnk_k);
     let f_csm_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_movies.parquet", ret_k, ret_k);
-    let f_csu_rnk = format!("stratified_metrics_top_{}_ranker_{}_cold_start_users.parquet", rnk_k, rnk_k);
     let f_csu_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_users.parquet", ret_k, ret_k);
-    let f_ctx_u = format!("contextual_hubness_user_stats_k_{}_ranker_contextual_k_{}.parquet", rnk_k, rnk_k);
-    let f_hub_u = format!("hubness_user_stats_k_{}_ranker_{}.parquet", rnk_k, rnk_k);
-    let f_ctx_json = format!("contextual_hubness_k_{}.json", rnk_k);
 
-    // 1. Top-K Slate Conversion & Immediate Engagement
+    // 1. Top-K Slate Conversion & Immediate Engagement (Primary Endpoint)
     let mut dim_conversion = DimensionAccumulator::new(
         "top_k_conversion_and_engagement",
         "Top-K Slate Conversion & Immediate User Engagement",
@@ -1231,43 +1691,101 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
-        if let Some(st) = rnk.global.get("ndcg_global") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
+    if let Some(prim) = parquet_stats.get(&f_primary_strat) {
+        if let Some(st) = prim.global.get("ndcg_global") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Global NDCG@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("rr_global") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global MRR@{}", rnk_k), st, 1.5, label_a, label_b);
+        if let Some(st) = prim.global.get("rr_global") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Global MRR@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("precision_global") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global Precision@{}", rnk_k), st, 1.2, label_a, label_b);
+        if let Some(st) = prim.global.get("precision_global") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Global Precision@{}", primary_k), st, 1.2, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("recall_global") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Global Recall@{}", rnk_k), st, 1.2, label_a, label_b);
+        if let Some(st) = prim.global.get("recall_global") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Global Recall@{}", primary_k), st, 1.2, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("ndcg_tier_0") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Head Movie (Tier 0) NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
+        if let Some(st) = prim.global.get("ndcg_tier_0") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Head Movie (Tier 0) NDCG@{}", primary_k), st, 1.0, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("recall_tier_0") {
-            dim_conversion.eval_parquet_stat(&rnk_lbl, &format!("Head Movie (Tier 0) Recall@{}", rnk_k), st, 1.0, label_a, label_b);
+        if let Some(st) = prim.global.get("recall_tier_0") {
+            dim_conversion.eval_parquet_stat(&primary_lbl, &format!("Head Movie (Tier 0) Recall@{}", primary_k), st, 1.0, label_a, label_b);
         }
-        if let Some(u0) = rnk.by_tier.get("user_tier_0") {
+        if let Some(u0) = prim.by_tier.get("user_tier_0") {
             if let Some(st) = u0.get("ndcg_global") {
-                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
+                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.0, label_a, label_b);
             }
             if let Some(st) = u0.get("rr_global") {
-                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
+                dim_conversion.eval_parquet_stat(&format!("{} Power Users (Tier 0)", primary_lbl), &format!("MRR@{}", primary_k), st, 1.0, label_a, label_b);
             }
         }
     }
 
-    // 2. Stage-1 Candidate Funnel Breadth & Recall Ceiling
+    // 2. Optional Stage-3 Reranker Lift & Refinement Pillar (only for Stage1Stage2Stage3)
+    let mut dim_stage3_lift = if analysis_type == CompareAnalysisType::Stage1Stage2Stage3 {
+        let rr_k = funnel.reranker_k.unwrap_or(5);
+        let mut acc = DimensionAccumulator::new(
+            "stage3_reranker_lift_and_refinement",
+            "Stage-3 Reranker Lift Over Stage-2 & Serving Efficiency",
+            vec![
+                "Incremental NDCG@5 & MRR@5 Lift over Stage-2",
+                "Query-Level Win Rate vs. Stage-2",
+                "Stage-3 Serving Latency (ms/query)",
+            ],
+        );
+        let f_rr_lift = format!("reranker_lift_k_{}.parquet", rr_k);
+        if let Some(lift_pq) = parquet_stats.get(&f_rr_lift) {
+            if let Some(st) = lift_pq.global.get("ndcg_delta") {
+                acc.eval_parquet_stat(&format!("Reranker@{} Lift", rr_k), &format!("ΔNDCG@{} vs Stage-2", rr_k), st, 1.5, label_a, label_b);
+            }
+            if let Some(st) = lift_pq.global.get("mrr_delta") {
+                acc.eval_parquet_stat(&format!("Reranker@{} Lift", rr_k), &format!("ΔMRR@{} vs Stage-2", rr_k), st, 1.3, label_a, label_b);
+            }
+            if let Some(st) = lift_pq.global.get("win") {
+                acc.eval_parquet_stat(&format!("Reranker@{} Lift", rr_k), "Query Win Rate vs Stage-2", st, 1.2, label_a, label_b);
+            }
+            if let Some(st) = lift_pq.global.get("loss") {
+                acc.eval_parquet_stat(&format!("Reranker@{} Lift", rr_k), "Query Loss Rate vs Stage-2 (Lower=Better)", st, 1.0, label_a, label_b);
+            }
+        }
+        acc.eval_summary_scalar(
+            "Stage-3 Diagnostics",
+            "Reranked-Only Net Win Rate",
+            summary_diffs,
+            "reranker_diagnostics.json",
+            "default",
+            "reranked_only_net_win_rate_vs_s2",
+            1.2,
+            2.0,
+            0.005,
+            label_a,
+            label_b,
+        );
+        acc.eval_summary_scalar(
+            "Stage-3 Diagnostics",
+            "Serving Latency (ms/query, Lower=Faster)",
+            summary_diffs,
+            "reranker_diagnostics.json",
+            "default",
+            "ms_per_query",
+            0.8,
+            10.0,
+            2.0,
+            label_a,
+            label_b,
+        );
+        Some(acc)
+    } else {
+        None
+    };
+
+    // 3. Upstream Candidate Funnel Breadth & Recall Ceiling
     let mut dim_funnel = DimensionAccumulator::new(
         "stage1_candidate_funnel_recall",
-        "Stage-1 ANN Candidate Funnel Breadth & Recall Ceiling",
+        "Upstream Candidate Funnel Breadth & Recall Ceiling",
         vec![
-            "Downstream Re-Ranking Recall Ceiling (@100)",
+            "Downstream Re-Ranking Recall Ceiling (@100 / @20)",
             "Candidate Pool Quality",
-            "Stage-1 ANN Filtering Efficiency",
+            "Stage-1 ANN & Upstream Filtering Efficiency",
         ],
     );
 
@@ -1285,18 +1803,29 @@ fn evaluate_business_value_scorecard(
             dim_funnel.eval_parquet_stat(&ret_full_lbl, &format!("Long-Tail Movie (Tier 2) Recall@{}", ret_k), st, 1.0, label_a, label_b);
         }
     }
-    if rnk_k != ret_k {
+    if ret_cut_k != ret_k {
         if let Some(ret20) = parquet_stats.get(&f_ret_cut) {
             if let Some(st) = ret20.global.get("recall_global") {
-                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global Recall@{}", rnk_k), st, 1.0, label_a, label_b);
+                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global Recall@{}", ret_cut_k), st, 1.0, label_a, label_b);
             }
             if let Some(st) = ret20.global.get("ndcg_global") {
-                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
+                dim_funnel.eval_parquet_stat(&ret_cut_lbl, &format!("Global NDCG@{}", ret_cut_k), st, 1.0, label_a, label_b);
+            }
+        }
+    }
+    // In Stage1Stage2Stage3, Stage-2 Ranker@20 is also part of the upstream funnel feeding Stage-3
+    if analysis_type == CompareAnalysisType::Stage1Stage2Stage3 {
+        if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
+            if let Some(st) = rnk.global.get("recall_global") {
+                dim_funnel.eval_parquet_stat(&rnk_lbl, &format!("Upstream Recall@{}", rnk_k), st, 1.3, label_a, label_b);
+            }
+            if let Some(st) = rnk.global.get("ndcg_global") {
+                dim_funnel.eval_parquet_stat(&rnk_lbl, &format!("Upstream NDCG@{}", rnk_k), st, 1.1, label_a, label_b);
             }
         }
     }
 
-    // 3. Long-Tail Catalog Discovery, Inventory Utilization & Supplier Fairness
+    // 4. Long-Tail Catalog Discovery, Inventory Utilization & Supplier Fairness
     let mut dim_long_tail = DimensionAccumulator::new(
         "long_tail_discovery_and_catalog_equity",
         "Long-Tail Catalog Discovery, Inventory Utilization & Supplier Fairness",
@@ -1308,24 +1837,24 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
-        if let Some(st) = rnk.global.get("ndcg_tier_2") {
-            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Long-Tail Movie (Tier 2) NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
+    if let Some(prim) = parquet_stats.get(&f_primary_strat) {
+        if let Some(st) = prim.global.get("ndcg_tier_2") {
+            dim_long_tail.eval_parquet_stat(&primary_lbl, &format!("Long-Tail Movie (Tier 2) NDCG@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("recall_tier_2") {
-            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Long-Tail Movie (Tier 2) Recall@{}", rnk_k), st, 1.5, label_a, label_b);
+        if let Some(st) = prim.global.get("recall_tier_2") {
+            dim_long_tail.eval_parquet_stat(&primary_lbl, &format!("Long-Tail Movie (Tier 2) Recall@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("ndcg_tier_1") {
-            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Torso Movie (Tier 1) NDCG@{}", rnk_k), st, 1.2, label_a, label_b);
+        if let Some(st) = prim.global.get("ndcg_tier_1") {
+            dim_long_tail.eval_parquet_stat(&primary_lbl, &format!("Torso Movie (Tier 1) NDCG@{}", primary_k), st, 1.2, label_a, label_b);
         }
-        if let Some(st) = rnk.global.get("recall_tier_1") {
-            dim_long_tail.eval_parquet_stat(&rnk_lbl, &format!("Torso Movie (Tier 1) Recall@{}", rnk_k), st, 1.2, label_a, label_b);
+        if let Some(st) = prim.global.get("recall_tier_1") {
+            dim_long_tail.eval_parquet_stat(&primary_lbl, &format!("Torso Movie (Tier 1) Recall@{}", primary_k), st, 1.2, label_a, label_b);
         }
     }
-    if let Some(pop) = parquet_stats.get(&f_pop_rnk) {
+    if let Some(pop) = parquet_stats.get(&f_primary_pop) {
         if let Some(st) = pop.global.get("abs_pop_bias_delta") {
             dim_long_tail.eval_parquet_stat(
-                &rnk_lbl,
+                &primary_lbl,
                 "Popularity Calibration Error |pop_bias_delta| (Lower=Closer to Organic)",
                 st,
                 1.0,
@@ -1333,24 +1862,84 @@ fn evaluate_business_value_scorecard(
                 label_b,
             );
         }
+        if let Some(st) = pop.global.get("abs_delta_log_pop") {
+            dim_long_tail.eval_parquet_stat(
+                &primary_lbl,
+                "Log-Popularity Calibration Error |delta_log_pop| vs Held-Out Positives (Lower=Better)",
+                st,
+                1.2,
+                label_a,
+                label_b,
+            );
+        }
     }
     dim_long_tail.eval_summary_scalar(
-        &rnk_lbl, &format!("Full Catalog Coverage@{}", rnk_k), summary_diffs,
-        "coverage.json", &rnk_tag, &format!("coverage_at_{}_full_{}", rnk_k, rnk_tag),
-        1.2, 2.0, 0.01, label_a, label_b,
+        &primary_lbl,
+        &format!("Full Catalog Coverage@{}", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("coverage_at_{}_full_{}", primary_k, primary_tag),
+        1.2,
+        2.0,
+        0.01,
+        label_a,
+        label_b,
     );
     dim_long_tail.eval_summary_scalar(
-        &rnk_lbl, &format!("Catalog Exposure Gini@{} (Lower=More Equitable)", rnk_k), summary_diffs,
-        "coverage.json", &rnk_tag, &format!("gini_at_{}_full_{}", rnk_k, rnk_tag),
-        1.2, 1.5, 0.01, label_a, label_b,
+        &primary_lbl,
+        &format!("Catalog Exposure Gini@{} (Lower=More Equitable)", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("gini_at_{}_full_{}", primary_k, primary_tag),
+        1.2,
+        1.5,
+        0.01,
+        label_a,
+        label_b,
     );
     dim_long_tail.eval_summary_scalar(
-        &rnk_lbl, &format!("Bottom-80% Catalog Impression Share@{}", rnk_k), summary_diffs,
-        "coverage.json", &rnk_tag, &format!("lorenz_at_{}_bottom_80_share_{}", rnk_k, rnk_tag),
-        1.2, 2.0, 0.005, label_a, label_b,
+        &primary_lbl,
+        &format!("Bottom-80% Catalog Impression Share@{}", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("lorenz_at_{}_bottom_80_share_{}", primary_k, primary_tag),
+        1.2,
+        2.0,
+        0.005,
+        label_a,
+        label_b,
+    );
+    dim_long_tail.eval_summary_scalar(
+        &primary_lbl,
+        &format!("Normalized Exposure Entropy@{}", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("uniformity_entropy_at_{}_full_{}", primary_k, primary_tag),
+        1.1,
+        1.5,
+        0.005,
+        label_a,
+        label_b,
+    );
+    dim_long_tail.eval_summary_scalar(
+        &primary_lbl,
+        &format!("Effective Catalog Size exp(H)@{}", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("effective_catalog_size_at_{}_full_{}", primary_k, primary_tag),
+        1.1,
+        2.5,
+        10.0,
+        label_a,
+        label_b,
     );
 
-    // 4. Cross-User Personalization, Slate Genre Variety & Light-User Retention
+    // 5. Cross-User Personalization, Slate Genre Variety & Light-User Retention
     let mut dim_personalization = DimensionAccumulator::new(
         "personalization_diversity_and_cohort_retention",
         "Cross-User Personalization, Slate Genre Variety & Light-User Retention",
@@ -1362,12 +1951,12 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(div_rnk) = parquet_stats.get(&f_div_rnk) {
-        if let Some(st) = div_rnk.global.get("interlist_diversity") {
-            dim_personalization.eval_parquet_stat(&rnk_lbl, "Inter-List Diversity (Personalization)", st, 1.5, label_a, label_b);
+    if let Some(div_prim) = parquet_stats.get(&f_primary_div) {
+        if let Some(st) = div_prim.global.get("interlist_diversity") {
+            dim_personalization.eval_parquet_stat(&primary_lbl, "Inter-List Diversity (Personalization)", st, 1.5, label_a, label_b);
         }
-        if let Some(st) = div_rnk.global.get("intralist_diversity") {
-            dim_personalization.eval_parquet_stat(&rnk_lbl, "Intra-List Diversity (Genre Breadth)", st, 1.5, label_a, label_b);
+        if let Some(st) = div_prim.global.get("intralist_diversity") {
+            dim_personalization.eval_parquet_stat(&primary_lbl, "Intra-List Diversity (Genre Breadth)", st, 1.5, label_a, label_b);
         }
     }
     if let Some(div_ret) = parquet_stats.get(&f_div_ret) {
@@ -1378,23 +1967,49 @@ fn evaluate_business_value_scorecard(
             dim_personalization.eval_parquet_stat(&ret_full_lbl, &format!("Inter-List Diversity@{}", ret_k), st, 1.0, label_a, label_b);
         }
     }
-    if let Some(rnk) = parquet_stats.get(&f_rnk_strat) {
-        if let Some(u2) = rnk.by_tier.get("user_tier_2") {
+    if let Some(prim) = parquet_stats.get(&f_primary_strat) {
+        if let Some(u2) = prim.by_tier.get("user_tier_2") {
             if let Some(st) = u2.get("ndcg_global") {
-                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.3, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.3, label_a, label_b);
             }
             if let Some(st) = u2.get("recall_global") {
-                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.2, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Light Users (Tier 2)", primary_lbl), &format!("Recall@{}", primary_k), st, 1.2, label_a, label_b);
             }
         }
-        if let Some(u1) = rnk.by_tier.get("user_tier_1") {
+        if let Some(u1) = prim.by_tier.get("user_tier_1") {
             if let Some(st) = u1.get("ndcg_global") {
-                dim_personalization.eval_parquet_stat(&format!("{} Mid-Tail Users (Tier 1)", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.0, label_a, label_b);
+                dim_personalization.eval_parquet_stat(&format!("{} Mid-Tail Users (Tier 1)", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.0, label_a, label_b);
             }
         }
     }
+    dim_personalization.eval_summary_scalar(
+        &format!("{} Power Users (Tier 0)", primary_lbl),
+        &format!("Equalized Cohort Gini@{} (Lower=More Personalized)", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("gini_equalized_at_{}_user_tier_0_{}", primary_k, primary_tag),
+        1.0,
+        1.5,
+        0.01,
+        label_a,
+        label_b,
+    );
+    dim_personalization.eval_summary_scalar(
+        &format!("{} Light Users (Tier 2)", primary_lbl),
+        &format!("Equalized Cohort Gini@{} (Lower=More Personalized)", primary_k),
+        summary_diffs,
+        "coverage.json",
+        &primary_tag,
+        &format!("gini_equalized_at_{}_user_tier_2_{}", primary_k, primary_tag),
+        1.0,
+        1.5,
+        0.01,
+        label_a,
+        label_b,
+    );
 
-    // 5. Cold-Start Onboarding & New Catalog Launch Resilience
+    // 6. Cold-Start Onboarding & New Catalog Launch Resilience
     let mut dim_cold_start = DimensionAccumulator::new(
         "cold_start_onboarding_and_launch_velocity",
         "New User Onboarding & New Catalog Launch Cold-Start Resilience",
@@ -1405,15 +2020,15 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(csm_rnk) = parquet_stats.get(&f_csm_rnk) {
-        if let Some(st) = csm_rnk.global.get("ndcg_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
+    if let Some(csm_prim) = parquet_stats.get(&f_primary_csm) {
+        if let Some(st) = csm_prim.global.get("ndcg_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = csm_rnk.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.3, label_a, label_b);
+        if let Some(st) = csm_prim.global.get("recall_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("Recall@{}", primary_k), st, 1.3, label_a, label_b);
         }
-        if let Some(st) = csm_rnk.global.get("rr_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
+        if let Some(st) = csm_prim.global.get("rr_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("MRR@{}", primary_k), st, 1.0, label_a, label_b);
         }
     }
     if let Some(csm_ret) = parquet_stats.get(&f_csm_ret) {
@@ -1421,15 +2036,15 @@ fn evaluate_business_value_scorecard(
             dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", ret_full_lbl), &format!("Recall@{}", ret_k), st, 1.2, label_a, label_b);
         }
     }
-    if let Some(csu_rnk) = parquet_stats.get(&f_csu_rnk) {
-        if let Some(st) = csu_rnk.global.get("ndcg_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("NDCG@{}", rnk_k), st, 1.5, label_a, label_b);
+    if let Some(csu_prim) = parquet_stats.get(&f_primary_csu) {
+        if let Some(st) = csu_prim.global.get("ndcg_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.5, label_a, label_b);
         }
-        if let Some(st) = csu_rnk.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("Recall@{}", rnk_k), st, 1.3, label_a, label_b);
+        if let Some(st) = csu_prim.global.get("recall_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", primary_lbl), &format!("Recall@{}", primary_k), st, 1.3, label_a, label_b);
         }
-        if let Some(st) = csu_rnk.global.get("rr_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", rnk_lbl), &format!("MRR@{}", rnk_k), st, 1.0, label_a, label_b);
+        if let Some(st) = csu_prim.global.get("rr_global") {
+            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Users {}", primary_lbl), &format!("MRR@{}", primary_k), st, 1.0, label_a, label_b);
         }
     }
     if let Some(csu_ret) = parquet_stats.get(&f_csu_ret) {
@@ -1438,54 +2053,249 @@ fn evaluate_business_value_scorecard(
         }
     }
 
-    // 6. Latent Space Health, Anti-Oversmoothing & Hub Suppression
+    // 7. Latent Space Health, Anti-Oversmoothing & Hub Suppression
     let mut dim_geometry = DimensionAccumulator::new(
         "latent_geometry_and_anti_hubness",
         "Latent Space Health, Anti-Oversmoothing & Hub Suppression",
         vec![
             "Algorithmic Stability & Resistance to Degenerate Hub Loops",
-            "GNN Subgraph Expressivity (Low Anisotropy / Anti-Oversmoothing)",
+            "Representation Expressivity (Low Anisotropy / Anti-Oversmoothing)",
             "Spherical Representation Fidelity Across Contexts",
         ],
     );
 
-    if let Some(ctx_u) = parquet_stats.get(&f_ctx_u) {
-        if let Some(st) = ctx_u.global.get("avg_slate_anisotropy") {
-            dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Slate Anisotropy (Lower=Less Oversmoothing)", st, 1.3, label_a, label_b);
-        }
-        if let Some(st) = ctx_u.global.get("avg_slate_nk") {
-            dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Hub Exposure N_k (Lower=Less Hub Dominance)", st, 1.0, label_a, label_b);
-        }
-    }
-    if let Some(hub_u) = parquet_stats.get(&f_hub_u) {
+    let f_hub_prim = format!("hubness_user_stats_k_{}_{}.parquet", primary_k, primary_tag);
+    if let Some(hub_u) = parquet_stats.get(&f_hub_prim) {
         if let Some(st) = hub_u.global.get("avg_slate_sim_to_centroid") {
-            dim_geometry.eval_parquet_stat(&format!("{} Hubness", rnk_lbl), "Slate Proximity to Global Centroid (Lower=Better)", st, 1.0, label_a, label_b);
+            dim_geometry.eval_parquet_stat(&format!("{} Hubness", primary_lbl), "Slate Proximity to Global Centroid (Lower=Better)", st, 1.0, label_a, label_b);
+        }
+        if let Some(st) = hub_u.global.get("avg_slate_nk") {
+            dim_geometry.eval_parquet_stat(&format!("{} Hubness", primary_lbl), "Hub Exposure N_k (Lower=Less Hub Dominance)", st, 1.0, label_a, label_b);
         }
     }
+
+    if analysis_type == CompareAnalysisType::Stage1 {
+        let f_hub_ret100 = format!("hubness_user_stats_k_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
+        if let Some(hub_u) = parquet_stats.get(&f_hub_ret100) {
+            if let Some(st) = hub_u.global.get("avg_slate_sim_to_centroid") {
+                dim_geometry.eval_parquet_stat(&format!("{} Hubness", ret_full_lbl), "Slate Proximity to Global Centroid (Lower=Better)", st, 1.2, label_a, label_b);
+            }
+            if let Some(st) = hub_u.global.get("avg_slate_nk") {
+                dim_geometry.eval_parquet_stat(&format!("{} Hubness", ret_full_lbl), "Hub Exposure N_k (Lower=Better)", st, 1.0, label_a, label_b);
+            }
+        }
+        dim_geometry.eval_summary_scalar(
+            &ret_full_lbl,
+            "Stage-1 Embedding Hubness Skewness",
+            summary_diffs,
+            "embedding_hubness.json",
+            &format!("retrieval_ann_{}", ret_k),
+            &format!("hubness_skewness_k_{}_retrieval_ann_{}", ret_k, ret_k),
+            1.2,
+            5.0,
+            0.20,
+            label_a,
+            label_b,
+        );
+    } else {
+        let f_ctx_u = format!(
+            "contextual_hubness_user_stats_k_{}_ranker_contextual_k_{}.parquet",
+            rnk_k, rnk_k
+        );
+        let f_ctx_json = format!("contextual_hubness_k_{}.json", rnk_k);
+        if let Some(ctx_u) = parquet_stats.get(&f_ctx_u) {
+            if let Some(st) = ctx_u.global.get("avg_slate_anisotropy") {
+                dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Slate Anisotropy (Lower=Less Oversmoothing)", st, 1.3, label_a, label_b);
+            }
+            if let Some(st) = ctx_u.global.get("avg_slate_nk") {
+                dim_geometry.eval_parquet_stat(&format!("GATv2 Contextual User Stats@{}", rnk_k), "Hub Exposure N_k (Lower=Less Hub Dominance)", st, 1.0, label_a, label_b);
+            }
+        }
+        dim_geometry.eval_summary_scalar(
+            "GATv2 Contextual Hubness",
+            "Contextual k-NN Skewness",
+            summary_diffs,
+            &f_ctx_json,
+            "default",
+            &format!("ctx_hubness_skewness_ranker_contextual_k_{}", rnk_k),
+            1.2,
+            5.0,
+            0.20,
+            label_a,
+            label_b,
+        );
+        dim_geometry.eval_summary_scalar(
+            "GATv2 Movie Spherical Fidelity",
+            "Mean Resultant Length R_bar (Higher=More Stable)",
+            summary_diffs,
+            "gatv2_spherical_fidelity.json",
+            "GATv2_spherical_fidelity_movie",
+            "mean_resultant_length_avg",
+            1.2,
+            1.5,
+            0.01,
+            label_a,
+            label_b,
+        );
+        dim_geometry.eval_summary_scalar(
+            "GATv2 User Spherical Fidelity",
+            "Mean Resultant Length R_bar (Higher=More Stable)",
+            summary_diffs,
+            "gatv2_spherical_fidelity.json",
+            "GATv2_spherical_fidelity_user",
+            "mean_resultant_length_avg",
+            1.2,
+            1.5,
+            0.01,
+            label_a,
+            label_b,
+        );
+    }
+
+    // Wang & Isola Hypersphere Uniformity, Positive-Pair Alignment, Intrinsic k-NN Hubness,
+    // and Cross-Modality Centroid Gap / Top-1 Cosine Similarity
+    let (geo_tag, geo_label, cross_diag_file) = if analysis_type == CompareAnalysisType::Stage1 {
+        ("twotower", "TwoTower Hypersphere", "twotower_embedding_diagnostics.json")
+    } else {
+        ("gatv2", "GATv2 Hypersphere", "gatv2_spherical_fidelity.json")
+    };
+
+    let f_geo_user = format!("user_embedding_hubness_{}.parquet", geo_tag);
+    if let Some(geo_u) = parquet_stats.get(&f_geo_user) {
+        if let Some(st) = geo_u.global.get("user_uniformity_potential") {
+            dim_geometry.eval_parquet_stat(
+                geo_label,
+                "User Log-Uniformity Potential (Lower=Better Spread)",
+                st,
+                1.2,
+                label_a,
+                label_b,
+            );
+        }
+        if let Some(st) = geo_u.global.get("user_pos_alignment") {
+            dim_geometry.eval_parquet_stat(
+                geo_label,
+                "User Positive-Pair Squared Distance Alignment (Lower=Tighter)",
+                st,
+                1.4,
+                label_a,
+                label_b,
+            );
+        }
+    }
+
+    let f_geo_movie = format!("movie_embedding_hubness_{}.parquet", geo_tag);
+    if let Some(geo_m) = parquet_stats.get(&f_geo_movie) {
+        if let Some(st) = geo_m.global.get("movie_uniformity_potential") {
+            dim_geometry.eval_parquet_stat(
+                geo_label,
+                "Movie Log-Uniformity Potential (Lower=Better Spread)",
+                st,
+                1.2,
+                label_a,
+                label_b,
+            );
+        }
+        if let Some(st) = geo_m.global.get("movie_pos_alignment") {
+            dim_geometry.eval_parquet_stat(
+                geo_label,
+                "Movie Positive-Pair Squared Distance Alignment (Lower=Tighter)",
+                st,
+                1.2,
+                label_a,
+                label_b,
+            );
+        }
+    }
+
     dim_geometry.eval_summary_scalar(
-        "GATv2 Contextual Hubness", "Contextual k-NN Skewness", summary_diffs,
-        &f_ctx_json, "default", &format!("ctx_hubness_skewness_ranker_contextual_k_{}", rnk_k),
-        1.2, 5.0, 0.20, label_a, label_b,
+        geo_label,
+        "Global Item Uniformity (Lower=Better Dispersion)",
+        summary_diffs,
+        "hypersphere_geometry.json",
+        geo_tag,
+        "uniformity_global_item",
+        1.1,
+        2.0,
+        0.05,
+        label_a,
+        label_b,
     );
     dim_geometry.eval_summary_scalar(
-        "GATv2 Movie Spherical Fidelity", "Mean Resultant Length R_bar (Higher=More Stable)", summary_diffs,
-        "gatv2_spherical_fidelity.json", "GATv2_spherical_fidelity_movie", "mean_resultant_length_avg",
-        1.2, 1.5, 0.01, label_a, label_b,
+        geo_label,
+        "Global User Uniformity (Lower=Better Dispersion)",
+        summary_diffs,
+        "hypersphere_geometry.json",
+        geo_tag,
+        "uniformity_global_user",
+        1.1,
+        2.0,
+        0.05,
+        label_a,
+        label_b,
     );
     dim_geometry.eval_summary_scalar(
-        "GATv2 User Spherical Fidelity", "Mean Resultant Length R_bar (Higher=More Stable)", summary_diffs,
-        "gatv2_spherical_fidelity.json", "GATv2_spherical_fidelity_user", "mean_resultant_length_avg",
-        1.2, 1.5, 0.01, label_a, label_b,
+        geo_label,
+        "Intrinsic Movie k=20 Hubness Skewness (Lower=Fewer Hubs)",
+        summary_diffs,
+        "hypersphere_geometry.json",
+        geo_tag,
+        "hubness_item_k20_skewness",
+        1.1,
+        5.0,
+        0.10,
+        label_a,
+        label_b,
+    );
+    dim_geometry.eval_summary_scalar(
+        geo_label,
+        "Intrinsic Movie k=20 Anti-Hub Fraction (Lower=Fewer Orphans)",
+        summary_diffs,
+        "hypersphere_geometry.json",
+        geo_tag,
+        "hubness_item_k20_antihub_pct",
+        1.0,
+        5.0,
+        0.01,
+        label_a,
+        label_b,
+    );
+    dim_geometry.eval_summary_scalar(
+        geo_label,
+        "Cross-Modality Centroid Gap ||u_bar - m_bar||_2 (Lower=Better Overlap)",
+        summary_diffs,
+        cross_diag_file,
+        "cross_modality_geometry",
+        "modality_gap_l2",
+        1.2,
+        3.0,
+        0.02,
+        label_a,
+        label_b,
+    );
+    dim_geometry.eval_summary_scalar(
+        geo_label,
+        "Mean User->Top1 Movie Cosine Sim (Higher=Stronger Alignment)",
+        summary_diffs,
+        cross_diag_file,
+        "cross_modality_geometry",
+        "user_top1_movie_sim",
+        1.2,
+        2.0,
+        0.01,
+        label_a,
+        label_b,
     );
 
-    let scorecard = vec![
-        dim_conversion.finalize(label_a, label_b),
-        dim_funnel.finalize(label_a, label_b),
-        dim_long_tail.finalize(label_a, label_b),
-        dim_personalization.finalize(label_a, label_b),
-        dim_cold_start.finalize(label_a, label_b),
-        dim_geometry.finalize(label_a, label_b),
-    ];
+    let mut scorecard = vec![dim_conversion.finalize(label_a, label_b)];
+    if let Some(s3_dim) = dim_stage3_lift.take() {
+        scorecard.push(s3_dim.finalize(label_a, label_b));
+    }
+    scorecard.push(dim_funnel.finalize(label_a, label_b));
+    scorecard.push(dim_long_tail.finalize(label_a, label_b));
+    scorecard.push(dim_personalization.finalize(label_a, label_b));
+    scorecard.push(dim_cold_start.finalize(label_a, label_b));
+    scorecard.push(dim_geometry.finalize(label_a, label_b));
 
     let mut best_by_goal = BTreeMap::new();
     let mut decision_matrix = Vec::new();
@@ -1503,7 +2313,10 @@ fn evaluate_business_value_scorecard(
     (scorecard, best_by_goal, decision_matrix)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_comparative_conclusions(
+    analysis_type: CompareAnalysisType,
+    funnel: FunnelKs,
     label_a: &str,
     label_b: &str,
     parquet_stats: &BTreeMap<String, ParquetFileComparison>,
@@ -1579,22 +2392,38 @@ pub fn synthesize_comparative_conclusions(
         }
     }
 
-    // Generate stage-level executive highlights for stratified_metrics files
     for (p_name, p_data) in parquet_stats {
         if !p_name.starts_with("stratified_metrics_top_") {
             continue;
         }
         let stage_label = if p_name.contains("cold_start_movies") {
-            format!("COLD-START MOVIES [{}]", p_name)
+            if p_name.contains("_reranker_") {
+                format!("COLD-START MOVIES RERANKER [{}]", p_name)
+            } else if p_name.contains("_ranker_") {
+                format!("COLD-START MOVIES RANKER [{}]", p_name)
+            } else {
+                format!("COLD-START MOVIES RETRIEVER [{}]", p_name)
+            }
         } else if p_name.contains("cold_start_users") {
-            format!("COLD-START USERS [{}]", p_name)
-        } else if p_name.contains("ranker_") {
+            if p_name.contains("_reranker_") {
+                format!("COLD-START USERS RERANKER [{}]", p_name)
+            } else if p_name.contains("_ranker_") {
+                format!("COLD-START USERS RANKER [{}]", p_name)
+            } else {
+                format!("COLD-START USERS RETRIEVER [{}]", p_name)
+            }
+        } else if p_name.contains("_reranker_") {
+            format!("WARM RERANKER [{}]", p_name)
+        } else if p_name.contains("_ranker_") {
             format!("WARM RANKER [{}]", p_name)
         } else {
             format!("WARM RETRIEVER [{}]", p_name)
         };
 
-        if let (Some(ndcg), Some(recall)) = (p_data.global.get("ndcg_global"), p_data.global.get("recall_global")) {
+        if let (Some(ndcg), Some(recall)) = (
+            p_data.global.get("ndcg_global"),
+            p_data.global.get("recall_global"),
+        ) {
             let ndcg_pct = ndcg.rel_diff_pct.unwrap_or(0.0);
             let rec_pct = recall.rel_diff_pct.unwrap_or(0.0);
             let mrr_pct = p_data
@@ -1626,9 +2455,91 @@ pub fn synthesize_comparative_conclusions(
         }
     }
 
-    // Evaluate the 6 Business Value Dimensions & Decision Matrix
+    // Verify Train/Val/Test Data Split Parity across Run A and Run B when `data_shifts.json` is present
+    if let Some(ds_block) = summary_diffs.get("data_shifts.json").and_then(|v| v.get("default")) {
+        let emd_keys = [
+            "movie_tier_emd_train_to_test",
+            "user_tier_emd_train_to_test",
+            "P_X_emd_train_to_test",
+            "P_Y|X_emd_train_to_test",
+        ];
+        let mut mismatched: Vec<String> = Vec::new();
+        for key in emd_keys {
+            if let Some(diff) = ds_block
+                .get(key)
+                .and_then(|m| m.get("abs_diff"))
+                .and_then(|v| v.as_f64())
+            {
+                if diff.abs() > 1e-4 {
+                    mismatched.push(format!("{} (Δ={:+.4})", key, diff));
+                }
+            }
+        }
+        if mismatched.is_empty() {
+            executive_highlights.push(
+                "DATA SPLIT PARITY VERIFIED: Both runs share identical Train/Val/Test tier distributions (`data_shifts.json` EMDs match)."
+                    .to_string(),
+            );
+        } else {
+            executive_highlights.push(format!(
+                "DATA SPLIT MISMATCH WARNING: `data_shifts.json` differs between {} and {} on [{}]. Verify both runs used the same dataset splits.",
+                label_a,
+                label_b,
+                mismatched.join(", ")
+            ));
+        }
+    }
+
+    // Highlight Cross-Modality Geometry & Hypersphere Uniformity/Alignment deltas when present
+    let (geo_tag, cross_diag_file) = if analysis_type == CompareAnalysisType::Stage1 {
+        ("twotower", "twotower_embedding_diagnostics.json")
+    } else {
+        ("gatv2", "gatv2_spherical_fidelity.json")
+    };
+    if let Some(cg) = summary_diffs
+        .get(cross_diag_file)
+        .and_then(|f| f.get("cross_modality_geometry"))
+    {
+        if let (Some(gap_a), Some(gap_b), Some(t1_a), Some(t1_b)) = (
+            cg.get("modality_gap_l2").and_then(|m| m.get("baseline_a")).and_then(|v| v.as_f64()),
+            cg.get("modality_gap_l2").and_then(|m| m.get("candidate_b")).and_then(|v| v.as_f64()),
+            cg.get("user_top1_movie_sim").and_then(|m| m.get("baseline_a")).and_then(|v| v.as_f64()),
+            cg.get("user_top1_movie_sim").and_then(|m| m.get("candidate_b")).and_then(|v| v.as_f64()),
+        ) {
+            executive_highlights.push(format!(
+                "CROSS-MODALITY GEOMETRY ({}): Modality Gap ||u_bar - m_bar||_2: {:.4} ({}) -> {:.4} ({}) | Mean User->Top1 Sim: {:.4} -> {:.4}.",
+                geo_tag, gap_a, label_a, gap_b, label_b, t1_a, t1_b
+            ));
+        }
+    }
+    if let Some(hg) = summary_diffs
+        .get("hypersphere_geometry.json")
+        .and_then(|f| f.get(geo_tag))
+    {
+        if let (Some(ui_a), Some(ui_b), Some(uu_a), Some(uu_b), Some(al_a), Some(al_b)) = (
+            hg.get("uniformity_global_item").and_then(|m| m.get("baseline_a")).and_then(|v| v.as_f64()),
+            hg.get("uniformity_global_item").and_then(|m| m.get("candidate_b")).and_then(|v| v.as_f64()),
+            hg.get("uniformity_global_user").and_then(|m| m.get("baseline_a")).and_then(|v| v.as_f64()),
+            hg.get("uniformity_global_user").and_then(|m| m.get("candidate_b")).and_then(|v| v.as_f64()),
+            hg.get("alignment_global").and_then(|m| m.get("baseline_a")).and_then(|v| v.as_f64()),
+            hg.get("alignment_global").and_then(|m| m.get("candidate_b")).and_then(|v| v.as_f64()),
+        ) {
+            executive_highlights.push(format!(
+                "HYPERSPHERE GEOMETRY ({}): Item Uniformity {:.2}->{:.2} | User Uniformity {:.2}->{:.2} | Pos Alignment Dist^2 {:.2}->{:.2} (lower=better).",
+                geo_tag, ui_a, ui_b, uu_a, uu_b, al_a, al_b
+            ));
+        }
+    }
+
     let (business_value_scorecard, best_model_by_business_goal, executive_business_decision_matrix) =
-        evaluate_business_value_scorecard(label_a, label_b, parquet_stats, summary_diffs);
+        evaluate_business_value_scorecard(
+            analysis_type,
+            funnel,
+            label_a,
+            label_b,
+            parquet_stats,
+            summary_diffs,
+        );
 
     let a_dim_wins: Vec<&str> = business_value_scorecard
         .iter()
@@ -1662,16 +2573,8 @@ pub fn synthesize_comparative_conclusions(
             if a_dim_wins.is_empty() { "All Tied".to_string() } else { a_dim_wins.join("; ") }
         )
     } else if n_imp > 0 && n_reg > 0 {
-        let a_summary = if a_dim_wins.is_empty() {
-            "None".to_string()
-        } else {
-            a_dim_wins.join("; ")
-        };
-        let b_summary = if b_dim_wins.is_empty() {
-            "None".to_string()
-        } else {
-            b_dim_wins.join("; ")
-        };
+        let a_summary = if a_dim_wins.is_empty() { "None".to_string() } else { a_dim_wins.join("; ") };
+        let b_summary = if b_dim_wins.is_empty() { "None".to_string() } else { b_dim_wins.join("; ") };
         format!(
             "TRADEOFF DETECTED BETWEEN {} AND {}: {} yielded {} significant improvements alongside {} significant regressions. {} is best for [{}], whereas {} is best for [{}]. See `business_value_scorecard` to align model selection with target business KPIs.",
             label_a, label_b, label_b, n_imp, n_reg, label_b, b_summary, label_a, a_summary
@@ -1683,8 +2586,14 @@ pub fn synthesize_comparative_conclusions(
         )
     };
 
+    let (primary_k, primary_tag, _) = primary_endpoint_for_analysis(analysis_type, funnel);
+
     json!({
         "comparison_metadata": {
+            "analysis_type": analysis_type.as_str(),
+            "primary_endpoint_tag": primary_tag,
+            "primary_endpoint_k": primary_k,
+            "funnel_ks": funnel,
             "baseline_model_a": label_a,
             "candidate_model_b": label_b,
             "significance_alpha": alpha,
@@ -1701,8 +2610,10 @@ pub fn synthesize_comparative_conclusions(
     })
 }
 
-/// Native Rust Graphics Rendering using `plotters`
+/// Native Rust Graphics Rendering using `plotters` (PNG via BitMapBackend)
+#[allow(clippy::too_many_arguments)]
 pub fn generate_comparison_graphics(
+    analysis_type: CompareAnalysisType,
     parquet_dir_a: &Path,
     parquet_dir_b: &Path,
     summary_dir_a: &Path,
@@ -1710,26 +2621,29 @@ pub fn generate_comparison_graphics(
     output_dir: &Path,
     label_a: &str,
     label_b: &str,
-    ranker_k: usize,
+    primary_k: usize,
+    primary_tag: &str,
+    primary_label: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-
     ensure_plotters_font_registered();
-
     fs::create_dir_all(output_dir)?;
 
-    // 1. Render Lorenz Curve Comparison
-    let l_a_path = summary_dir_a.join(format!("lorenz_curve_top_{}_ranker_{}.json", ranker_k, ranker_k));
-    let l_b_path = summary_dir_b.join(format!("lorenz_curve_top_{}_ranker_{}.json", ranker_k, ranker_k));
+    // 1. Render Lorenz Curve Comparison for primary endpoint
+    let l_a_path = summary_dir_a.join(format!("lorenz_curve_top_{}_{}.json", primary_k, primary_tag));
+    let l_b_path = summary_dir_b.join(format!("lorenz_curve_top_{}_{}.json", primary_k, primary_tag));
     if l_a_path.is_file() && l_b_path.is_file() {
         let curve_a: Vec<f64> = serde_json::from_reader(BufReader::new(File::open(l_a_path)?))?;
         let curve_b: Vec<f64> = serde_json::from_reader(BufReader::new(File::open(l_b_path)?))?;
 
-        let file_path = output_dir.join("lorenz_curve_comparison.svg");
+        let file_path = output_dir.join(format!("lorenz_curve_comparison_{}.png", primary_tag));
         let root = BitMapBackend::new(&file_path, (800, 800)).into_drawing_area();
         root.fill(&WHITE)?;
 
         let mut chart = ChartBuilder::on(&root)
-            .caption("Catalog Popularity Concentration (Lorenz Curve)", ("sans-serif", 22).into_font())
+            .caption(
+                format!("Catalog Popularity Concentration (Lorenz Curve — {})", primary_label),
+                ("sans-serif", 20).into_font(),
+            )
             .margin(25)
             .x_label_area_size(45)
             .y_label_area_size(45)
@@ -1741,27 +2655,50 @@ pub fn generate_comparison_graphics(
             .y_desc("Cumulative Recommendations Share (%)")
             .draw()?;
 
+        let read_gini = |dir: &Path| -> Option<f64> {
+            let cov_path = dir.join("coverage.json");
+            let v: Value = serde_json::from_reader(BufReader::new(File::open(cov_path).ok()?)).ok()?;
+            v.get(primary_tag)?
+                .get("metrics")?
+                .get(&format!("gini_at_{}_full_{}", primary_k, primary_tag))?
+                .as_f64()
+        };
+        let lorenz_label_a = match read_gini(summary_dir_a) {
+            Some(g) => format!("{} (Gini={:.3})", label_a, g),
+            None => label_a.to_string(),
+        };
+        let lorenz_label_b = match read_gini(summary_dir_b) {
+            Some(g) => format!("{} (Gini={:.3})", label_b, g),
+            None => label_b.to_string(),
+        };
+
         let n = curve_a.len().max(1) as f64;
-        let pts_a: Vec<(f64, f64)> = curve_a
-            .iter()
-            .enumerate()
-            .map(|(i, &y)| ((i as f64 + 1.0) * 100.0 / n, y))
-            .collect();
-        let pts_b: Vec<(f64, f64)> = curve_b
-            .iter()
-            .enumerate()
-            .map(|(i, &y)| ((i as f64 + 1.0) * 100.0 / n, y))
-            .collect();
+        let mut pts_a: Vec<(f64, f64)> = Vec::with_capacity(curve_a.len() + 1);
+        pts_a.push((0.0, 0.0));
+        pts_a.extend(
+            curve_a
+                .iter()
+                .enumerate()
+                .map(|(i, &y)| ((i as f64 + 1.0) * 100.0 / n, y)),
+        );
+        let mut pts_b: Vec<(f64, f64)> = Vec::with_capacity(curve_b.len() + 1);
+        pts_b.push((0.0, 0.0));
+        pts_b.extend(
+            curve_b
+                .iter()
+                .enumerate()
+                .map(|(i, &y)| ((i as f64 + 1.0) * 100.0 / n, y)),
+        );
 
         chart
             .draw_series(LineSeries::new(pts_a, &RGBColor(46, 139, 87)))?
             .legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(46, 139, 87)))
-            .label(label_a);
+            .label(lorenz_label_a);
 
         chart
             .draw_series(LineSeries::new(pts_b, &RGBColor(220, 20, 60)))?
             .legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(220, 20, 60)))
-            .label(label_b);
+            .label(lorenz_label_b);
 
         chart
             .draw_series(LineSeries::new(vec![(0.0, 0.0), (100.0, 1.0)], &RGBColor(128, 128, 128)))?
@@ -1777,10 +2714,10 @@ pub fn generate_comparison_graphics(
         root.present()?;
     }
 
-    // 2. Load Parquet Data for Stratified & Delta Analysis
-    let strat_file = format!("stratified_metrics_top_{}_ranker_{}.parquet", ranker_k, ranker_k);
-    let path_a = parquet_dir_a.join(strat_file.clone());
-    let path_b = parquet_dir_b.join(strat_file);
+    // 2. Render User Tier Stratification Grouped Bar Chart for primary endpoint
+    let strat_file = format!("stratified_metrics_top_{}_{}.parquet", primary_k, primary_tag);
+    let path_a = parquet_dir_a.join(&strat_file);
+    let path_b = parquet_dir_b.join(&strat_file);
 
     if path_a.is_file() && path_b.is_file() {
         let df_a = ParquetReader::new(File::open(&path_a)?).finish()?;
@@ -1806,75 +2743,244 @@ pub fn generate_comparison_graphics(
                 )
                 .collect()?;
 
-            if joined.height() > 0 {
-                // Render User Tier Grouped Bar Chart
-                if joined.schema().contains("user_tier") {
-                    let file_path = output_dir.join("user_tier_stratification.svg");
-                    let root = BitMapBackend::new(&file_path, (900, 500)).into_drawing_area();
-                    root.fill(&WHITE)?;
+            if joined.height() > 0 && joined.schema().contains("user_tier") {
+                let file_path = output_dir.join(format!("user_tier_stratification_{}.png", primary_tag));
+                let root = BitMapBackend::new(&file_path, (900, 500)).into_drawing_area();
+                root.fill(&WHITE)?;
 
-                    let mut mean_ndcg_a = [0.0; 3];
-                    let mut mean_ndcg_b = [0.0; 3];
-                    let tier_series = joined.clone().column("user_tier")?.as_materialized_series().cast(&DataType::Int32)?;
-                    let tier_ca = tier_series.i32()?;
-                    let tmp = joined.column("ndcg_global")?.as_materialized_series().cast(&DataType::Float64).expect("error extracting column ndcg_global");
-                    let ndcg_a_ca = tmp.f64()?;
-                    let tmp = joined.column("ndcg_global_b")?.as_materialized_series().cast(&DataType::Float64).expect("error extracting column ndcg_global_b");
-                    let ndcg_b_ca = tmp.f64()?;
+                let mut mean_ndcg_a = [0.0; 3];
+                let mut mean_ndcg_b = [0.0; 3];
+                let tier_series = joined
+                    .column("user_tier")?
+                    .as_materialized_series()
+                    .cast(&DataType::Int32)?;
+                let tier_ca = tier_series.i32()?;
+                let ndcg_a_s = joined
+                    .column("ndcg_global")?
+                    .as_materialized_series()
+                    .cast(&DataType::Float64)?;
+                let ndcg_a_ca = ndcg_a_s.f64()?;
+                let ndcg_b_s = joined
+                    .column("ndcg_global_b")?
+                    .as_materialized_series()
+                    .cast(&DataType::Float64)?;
+                let ndcg_b_ca = ndcg_b_s.f64()?;
 
-                    let mut counts = [0; 3];
-                    for (t_opt, (na_opt, nb_opt)) in tier_ca.iter().zip(ndcg_a_ca.iter().zip(ndcg_b_ca.iter())) {
-                        if let (Some(t), Some(na), Some(nb)) = (t_opt, na_opt, nb_opt) {
-                            if t >= 0 && t <= 2 {
-                                let idx = t as usize;
-                                mean_ndcg_a[idx] += na;
-                                mean_ndcg_b[idx] += nb;
-                                counts[idx] += 1;
-                            }
+                let mut counts = [0; 3];
+                for (t_opt, (na_opt, nb_opt)) in
+                    tier_ca.iter().zip(ndcg_a_ca.iter().zip(ndcg_b_ca.iter()))
+                {
+                    if let (Some(t), Some(na), Some(nb)) = (t_opt, na_opt, nb_opt) {
+                        if (0..=2).contains(&t) {
+                            let idx = t as usize;
+                            mean_ndcg_a[idx] += na;
+                            mean_ndcg_b[idx] += nb;
+                            counts[idx] += 1;
                         }
                     }
-                    for i in 0..3 {
-                        if counts[i] > 0 {
-                            mean_ndcg_a[i] /= counts[i] as f64;
-                            mean_ndcg_b[i] /= counts[i] as f64;
-                        }
+                }
+                for i in 0..3 {
+                    if counts[i] > 0 {
+                        mean_ndcg_a[i] /= counts[i] as f64;
+                        mean_ndcg_b[i] /= counts[i] as f64;
                     }
+                }
 
-                    let y_max = mean_ndcg_a.iter().chain(mean_ndcg_b.iter()).copied().fold(0.05_f64, f64::max) * 1.25;
-                    let mut chart = ChartBuilder::on(&root)
-                        .caption(format!("Performance Stratification by User Tier: {} vs {}", label_b, label_a), ("sans-serif", 20).into_font())
-                        .margin(25)
-                        .x_label_area_size(40)
-                        .y_label_area_size(40)
-                        .build_cartesian_2d(0f64..3f64, 0f64..y_max)?;
+                let y_max = mean_ndcg_a
+                    .iter()
+                    .chain(mean_ndcg_b.iter())
+                    .copied()
+                    .fold(0.05_f64, f64::max)
+                    * 1.25;
+                let mut chart = ChartBuilder::on(&root)
+                    .caption(
+                        format!(
+                            "User Tier Stratification ({}): {} vs {}",
+                            primary_label, label_b, label_a
+                        ),
+                        ("sans-serif", 20).into_font(),
+                    )
+                    .margin(25)
+                    .x_label_area_size(40)
+                    .y_label_area_size(45)
+                    .build_cartesian_2d(0f64..3f64, 0f64..y_max)?;
 
-                    // Tier 0 = Power Users (top 20%), Tier 1 = Mid-Tail (middle 60%), Tier 2 = Light Users (bottom 20%)
-                    chart.configure_mesh().x_labels(3).x_label_formatter(&|v| match *v as i32 {
+                chart
+                    .configure_mesh()
+                    .x_labels(3)
+                    .x_label_formatter(&|v| match *v as i32 {
                         0 => "Tier 0 (Power)".to_string(),
                         1 => "Tier 1 (Mid-Tail)".to_string(),
                         _ => "Tier 2 (Light)".to_string(),
-                    }).y_desc("Mean NDCG@20").draw()?;
+                    })
+                    .y_desc(format!("Mean NDCG@{}", primary_k))
+                    .draw()?;
 
-                    let width = 0.35;
-                    chart.draw_series(
-                        (0..3).map(|i| Rectangle::new([(i as f64 + 0.15, 0.0), (i as f64 + 0.15 + width, mean_ndcg_a[i])], RGBColor(46, 139, 87).filled()))
-                    )?.legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(46, 139, 87))).label(label_a);
+                let width = 0.35;
+                chart
+                    .draw_series((0..3).map(|i| {
+                        Rectangle::new(
+                            [
+                                (i as f64 + 0.15, 0.0),
+                                (i as f64 + 0.15 + width, mean_ndcg_a[i]),
+                            ],
+                            RGBColor(46, 139, 87).filled(),
+                        )
+                    }))?
+                    .legend(move |(x, y)| {
+                        PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(46, 139, 87))
+                    })
+                    .label(label_a);
 
-                    chart.draw_series(
-                        (0..3).map(|i| Rectangle::new([(i as f64 + 0.15 + width, 0.0), (i as f64 + 0.15 + width * 2.0, mean_ndcg_b[i])], RGBColor(220, 20, 60).filled()))
-                    )?.legend(move |(x, y)| PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(220, 20, 60))).label(label_b);
+                chart
+                    .draw_series((0..3).map(|i| {
+                        Rectangle::new(
+                            [
+                                (i as f64 + 0.15 + width, 0.0),
+                                (i as f64 + 0.15 + width * 2.0, mean_ndcg_b[i]),
+                            ],
+                            RGBColor(220, 20, 60).filled(),
+                        )
+                    }))?
+                    .legend(move |(x, y)| {
+                        PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(220, 20, 60))
+                    })
+                    .label(label_b);
 
-                    chart.configure_series_labels().background_style(&WHITE.mix(0.85)).border_style(&BLACK).draw()?;
-                    root.present()?;
-                }
+                chart
+                    .configure_series_labels()
+                    .background_style(&WHITE.mix(0.85))
+                    .border_style(&BLACK)
+                    .draw()?;
+                root.present()?;
             }
         }
     }
 
-    println!("[Graphics] Native Plotters charts successfully rendered to: {:?}", output_dir);
+    // 3. Render Hypersphere Geometry & Cross-Modality Comparison Chart (when available)
+    let (geo_tag, cross_diag_file) = if analysis_type == CompareAnalysisType::Stage1 {
+        ("twotower", "twotower_embedding_diagnostics.json")
+    } else {
+        ("gatv2", "gatv2_spherical_fidelity.json")
+    };
+    let hg_a_path = summary_dir_a.join("hypersphere_geometry.json");
+    let hg_b_path = summary_dir_b.join("hypersphere_geometry.json");
+    if hg_a_path.is_file() && hg_b_path.is_file() {
+        if let (Ok(hg_a), Ok(hg_b)) = (
+            serde_json::from_reader::<_, Value>(BufReader::new(File::open(&hg_a_path)?)),
+            serde_json::from_reader::<_, Value>(BufReader::new(File::open(&hg_b_path)?)),
+        ) {
+            let get_hg = |root: &Value, k: &str| -> Option<f64> {
+                root.get(geo_tag)?.get("metrics")?.get(k)?.as_f64()
+            };
+            let cg_a: Option<Value> = File::open(summary_dir_a.join(cross_diag_file))
+                .ok()
+                .and_then(|f| serde_json::from_reader(BufReader::new(f)).ok());
+            let cg_b: Option<Value> = File::open(summary_dir_b.join(cross_diag_file))
+                .ok()
+                .and_then(|f| serde_json::from_reader(BufReader::new(f)).ok());
+            let get_cg = |root: &Option<Value>, k: &str| -> Option<f64> {
+                root.as_ref()?.get("cross_modality_geometry")?.get(k)?.as_f64()
+            };
+
+            let mut bars: Vec<(&str, f64, f64)> = Vec::new();
+            if let (Some(a), Some(b)) = (get_hg(&hg_a, "alignment_global"), get_hg(&hg_b, "alignment_global")) {
+                bars.push(("Pos Align Dist^2", a, b));
+            }
+            if let (Some(a), Some(b)) = (get_cg(&cg_a, "modality_gap_l2"), get_cg(&cg_b, "modality_gap_l2")) {
+                bars.push(("Modality Gap L2", a, b));
+            }
+            if let (Some(a), Some(b)) = (get_cg(&cg_a, "user_top1_movie_sim"), get_cg(&cg_b, "user_top1_movie_sim")) {
+                bars.push(("Top1 Cosine Sim", a, b));
+            }
+            if let (Some(a), Some(b)) = (get_cg(&cg_a, "user_top15_movie_sim"), get_cg(&cg_b, "user_top15_movie_sim")) {
+                bars.push(("Top15 Cosine Sim", a, b));
+            }
+            if let (Some(a), Some(b)) = (get_hg(&hg_a, "hubness_item_k20_antihub_pct"), get_hg(&hg_b, "hubness_item_k20_antihub_pct")) {
+                bars.push(("k20 Anti-Hub %", a, b));
+            }
+
+            if !bars.is_empty() {
+                let n_bars = bars.len();
+                let y_max = bars
+                    .iter()
+                    .flat_map(|&(_, a, b)| [a, b])
+                    .fold(0.2_f64, f64::max)
+                    * 1.25;
+                let geo_png = output_dir.join(format!("hypersphere_geometry_comparison_{}.png", geo_tag));
+                let root = BitMapBackend::new(&geo_png, (1050, 520)).into_drawing_area();
+                root.fill(&WHITE)?;
+
+                let mut chart = ChartBuilder::on(&root)
+                    .caption(
+                        format!(
+                            "Hypersphere Alignment & Cross-Modality Geometry ({}): {} vs {}",
+                            geo_tag, label_b, label_a
+                        ),
+                        ("sans-serif", 19).into_font(),
+                    )
+                    .margin(25)
+                    .x_label_area_size(45)
+                    .y_label_area_size(50)
+                    .build_cartesian_2d(0f64..(n_bars as f64), 0f64..y_max)?;
+
+                let bar_labels: Vec<String> = bars.iter().map(|&(lbl, _, _)| lbl.to_string()).collect();
+                chart
+                    .configure_mesh()
+                    .x_labels(n_bars)
+                    .x_label_formatter(&|v| {
+                        let idx = (*v).floor() as usize;
+                        bar_labels.get(idx).cloned().unwrap_or_default()
+                    })
+                    .y_desc("Metric Value")
+                    .draw()?;
+
+                let width = 0.34;
+                chart
+                    .draw_series(bars.iter().enumerate().map(|(i, &(_, va, _))| {
+                        Rectangle::new(
+                            [(i as f64 + 0.16, 0.0), (i as f64 + 0.16 + width, va.max(0.0))],
+                            RGBColor(46, 139, 87).filled(),
+                        )
+                    }))?
+                    .legend(move |(x, y)| {
+                        PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(46, 139, 87))
+                    })
+                    .label(label_a);
+
+                chart
+                    .draw_series(bars.iter().enumerate().map(|(i, &(_, _, vb))| {
+                        Rectangle::new(
+                            [
+                                (i as f64 + 0.16 + width, 0.0),
+                                (i as f64 + 0.16 + width * 2.0, vb.max(0.0)),
+                            ],
+                            RGBColor(220, 20, 60).filled(),
+                        )
+                    }))?
+                    .legend(move |(x, y)| {
+                        PathElement::new(vec![(x, y), (x + 20, y)], RGBColor(220, 20, 60))
+                    })
+                    .label(label_b);
+
+                chart
+                    .configure_series_labels()
+                    .background_style(&WHITE.mix(0.85))
+                    .border_style(&BLACK)
+                    .draw()?;
+                root.present()?;
+            }
+        }
+    }
+
+    println!(
+        "[Graphics] Native Plotters charts successfully rendered to: {:?}",
+        output_dir
+    );
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn generate_comparison_graphics_python(
     parquet_dir_a: &Path,
     parquet_dir_b: &Path,
@@ -1883,6 +2989,8 @@ pub fn generate_comparison_graphics_python(
     output_dir: &Path,
     label_a: &str,
     label_b: &str,
+    primary_k: usize,
+    primary_tag: &str,
 ) {
     let script_content = format!(
         r#"
@@ -1902,12 +3010,13 @@ summary_b = Path(r"{3}")
 out_dir = Path(r"{4}")
 label_a = r"{5}"
 label_b = r"{6}"
+primary_k = {7}
+primary_tag = r"{8}"
 
 out_dir.mkdir(parents=True, exist_ok=True)
 sns.set_theme(style="whitegrid", palette="muted")
 
-# 1. Paired Delta Distributions
-strat_file = "stratified_metrics_top_20_ranker_20.parquet"
+strat_file = f"stratified_metrics_top_{{primary_k}}_{{primary_tag}}.parquet"
 p_a = parquet_a / strat_file
 p_b = parquet_b / strat_file
 
@@ -1919,8 +3028,8 @@ if p_a.is_file() and p_b.is_file():
         if joined.height > 0:
             fig, axes = plt.subplots(1, 2, figsize=(14, 5))
             metrics = [
-                ("ndcg_global", "ndcg_global_b", "NDCG@20 Paired Delta (Candidate - Baseline)"),
-                ("recall_global", "recall_global_b", "Recall@20 Paired Delta (Candidate - Baseline)"),
+                ("ndcg_global", "ndcg_global_b", f"NDCG@{{primary_k}} Paired Delta (Candidate - Baseline)"),
+                ("recall_global", "recall_global_b", f"Recall@{{primary_k}} Paired Delta (Candidate - Baseline)"),
             ]
             for idx, (ca, cb, title) in enumerate(metrics):
                 if ca in joined.columns and cb in joined.columns:
@@ -1934,39 +3043,13 @@ if p_a.is_file() and p_b.is_file():
                     axes[idx].set_xlabel("Delta Value", fontsize=10)
                     axes[idx].set_ylabel("User Count", fontsize=10)
                     axes[idx].legend(frameon=True, fontsize=9)
-            plt.suptitle(f"Paired Per-User Delta Distribution: {{label_b}} vs {{label_a}}", fontsize=14, fontweight="bold", y=1.02)
+            plt.suptitle(f"Paired Per-User Delta Distribution ({{primary_tag}}): {{label_b}} vs {{label_a}}", fontsize=14, fontweight="bold", y=1.02)
             plt.tight_layout()
-            plt.savefig(out_dir / "paired_deltas_distribution.svg", dpi=300, bbox_inches="tight")
+            plt.savefig(out_dir / f"paired_deltas_distribution_{{primary_tag}}.svg", dpi=300, bbox_inches="tight")
             plt.close()
 
-        # 2. User Tier Stratification (Tier 0 = Power, Tier 1 = Mid-Tail, Tier 2 = Light)
-        if "user_tier" in joined.columns:
-            tier_names = {{0: "Tier 0 (Power)", 1: "Tier 1 (Mid-Tail)", 2: "Tier 2 (Light)"}}
-            rows = []
-            for t_val in (0, 1, 2):
-                sub = joined.filter(pl.col("user_tier") == t_val)
-                if sub.height > 0:
-                    for m_col, m_lbl in [("ndcg_global", "NDCG@20"), ("recall_global", "Recall@20")]:
-                        mA = sub[m_col].cast(pl.Float64).to_numpy()
-                        mB_vals = sub[f"{{m_col}}_b"].cast(pl.Float64).to_numpy()
-                        rows.append({{ "Tier": tier_names.get(t_val, f"Tier {{t_val}}"), "Metric": m_lbl, "Model": label_a, "Value": float(np.nanmean(mA)) }})
-                        rows.append({{ "Tier": tier_names.get(t_val, f"Tier {{t_val}}"), "Metric": m_lbl, "Model": label_b, "Value": float(np.nanmean(mB_vals)) }})
-            if rows:
-                import pandas as pd
-                df_plot = pd.DataFrame(rows)
-                plt.figure(figsize=(10, 5))
-                sns.barplot(data=df_plot, x="Tier", y="Value", hue="Model", palette="Set2")
-                plt.title(f"Performance Stratification by User Tier: {{label_b}} vs {{label_a}}", fontsize=13, fontweight="bold")
-                plt.ylabel("Metric Score", fontsize=11)
-                plt.xlabel("User Interaction Tier", fontsize=11)
-                plt.legend(title="Model Run", frameon=True)
-                plt.tight_layout()
-                plt.savefig(out_dir / "user_tier_stratification.svg", dpi=300, bbox_inches="tight")
-                plt.close()
-
-# 3. Lorenz Curve Comparison
-l_a = summary_a / "lorenz_curve_top_20_ranker_20.json"
-l_b = summary_b / "lorenz_curve_top_20_ranker_20.json"
+l_a = summary_a / f"lorenz_curve_top_{{primary_k}}_{{primary_tag}}.json"
+l_b = summary_b / f"lorenz_curve_top_{{primary_k}}_{{primary_tag}}.json"
 if l_a.is_file() and l_b.is_file():
     with open(l_a, "r", encoding="utf-8") as fa, open(l_b, "r", encoding="utf-8") as fb:
         c_a = json.load(fa)
@@ -1977,12 +3060,12 @@ if l_a.is_file() and l_b.is_file():
         plt.plot(x_vals, [0] + c_a[:-1] if len(c_a) > 0 else c_a, label=label_a, linewidth=2.5, color="forestgreen")
         plt.plot(x_vals, [0] + c_b[:-1] if len(c_b) > 0 else c_b, label=label_b, linewidth=2.5, color="crimson")
         plt.plot([0, 100], [0, 1], linestyle="--", color="gray", label="Line of Perfect Equality", linewidth=1.5)
-        plt.title("Catalog Popularity Concentration (Lorenz Curve)", fontsize=13, fontweight="bold")
+        plt.title(f"Catalog Popularity Concentration (Lorenz — {{primary_tag}})", fontsize=13, fontweight="bold")
         plt.xlabel("Cumulative Catalog Items (%)", fontsize=11)
         plt.ylabel("Cumulative Recommendations Share (%)", fontsize=11)
         plt.legend(frameon=True, loc="upper left")
         plt.tight_layout()
-        plt.savefig(out_dir / "lorenz_curve_comparison.svg", dpi=300, bbox_inches="tight")
+        plt.savefig(out_dir / f"lorenz_curve_comparison_{{primary_tag}}.svg", dpi=300, bbox_inches="tight")
         plt.close()
 
 print("[Graphics] Comparison charts rendered successfully.")
@@ -1994,6 +3077,8 @@ print("[Graphics] Comparison charts rendered successfully.")
         output_dir.display(),
         label_a,
         label_b,
+        primary_k,
+        primary_tag,
     );
 
     let script_path = output_dir.join("generate_plots.py");
@@ -2022,6 +3107,14 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
 
     fs::create_dir_all(&args.output_dir)?;
 
+    let (resolved_analysis_type, meta_a, meta_b) = resolve_analysis_type(
+        args.analysis_type,
+        &args.summary_dir_a,
+        &args.parquet_dir_a,
+        &args.summary_dir_b,
+        &args.parquet_dir_b,
+    );
+
     let label_a = args.label_a.clone().unwrap_or_else(|| {
         args.summary_dir_a
             .file_name()
@@ -2037,15 +3130,40 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
             .to_string()
     });
 
-    println!("[1/4] Comparing JSON summaries: {} vs {}...", label_a, label_b);
-    let (summary_diffs, run_conclusions) =
-        compare_summary_dirs(&args.summary_dir_a, &args.summary_dir_b)?;
+    println!(
+        "[1/4] Comparing JSON summaries ({:?}): {} vs {}...",
+        resolved_analysis_type, label_a, label_b
+    );
+    let (summary_diffs, run_conclusions) = compare_summary_dirs(
+        &args.summary_dir_a,
+        &args.summary_dir_b,
+        resolved_analysis_type,
+    )?;
 
     println!("[2/4] Running paired t-tests and Wilcoxon signed-rank tests on Parquet files...");
-    let parquet_stats = compare_parquet_dirs(&args.parquet_dir_a, &args.parquet_dir_b, args.alpha)?;
+    let parquet_stats = compare_parquet_dirs(
+        &args.parquet_dir_a,
+        &args.parquet_dir_b,
+        args.alpha,
+        resolved_analysis_type,
+    )?;
 
-    println!("[3/4] Synthesizing comparative conclusions & business value scorecard...");
+    let funnel = detect_funnel_ks(
+        resolved_analysis_type,
+        meta_a.as_ref(),
+        meta_b.as_ref(),
+        &parquet_stats,
+    );
+    let (primary_k, primary_tag, primary_label) =
+        primary_endpoint_for_analysis(resolved_analysis_type, funnel);
+
+    println!(
+        "[3/4] Synthesizing comparative conclusions & business value scorecard (primary endpoint: {})...",
+        primary_label
+    );
     let conclusions_payload = synthesize_comparative_conclusions(
+        resolved_analysis_type,
+        funnel,
         &label_a,
         &label_b,
         &parquet_stats,
@@ -2054,10 +3172,9 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         args.alpha,
     );
 
-    let (_ret_k, ranker_k) = detect_funnel_ks(&parquet_stats);
-
-    println!("[4/4] Generating publication-ready comparison graphics...");
+    println!("[4/4] Generating comparison graphics for {}...", primary_label);
     if let Err(e) = generate_comparison_graphics(
+        resolved_analysis_type,
         &args.parquet_dir_a,
         &args.parquet_dir_b,
         &args.summary_dir_a,
@@ -2065,22 +3182,30 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         &args.output_dir,
         &label_a,
         &label_b,
-        ranker_k,
+        primary_k,
+        &primary_tag,
+        &primary_label,
     ) {
         eprintln!("[Graphics] Warning: Failed to render comparison graphics: {}", e);
     }
 
     let metrics_payload = json!({
         "metadata": {
+            "analysis_type": resolved_analysis_type.as_str(),
+            "primary_endpoint_tag": primary_tag,
+            "primary_endpoint_k": primary_k,
+            "funnel_ks": funnel,
             "baseline_a": {
                 "label": label_a,
                 "summary_dir": args.summary_dir_a,
                 "parquet_dir": args.parquet_dir_a,
+                "analysis_metadata": meta_a,
             },
             "candidate_b": {
                 "label": label_b,
                 "summary_dir": args.summary_dir_b,
                 "parquet_dir": args.parquet_dir_b,
+                "analysis_metadata": meta_b,
             },
             "alpha": args.alpha,
         },
@@ -2129,41 +3254,53 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 mod compare_post_training_analysis {
     use super::*;
 
+    fn run_suffix(
+        analysis_type: CompareAnalysisType,
+        q_ver: usize,
+        r_ver: usize,
+        rr_ver: usize,
+    ) -> String {
+        match analysis_type {
+            CompareAnalysisType::Stage1 => format!("q{:02}", q_ver),
+            CompareAnalysisType::Stage1Stage2 | CompareAnalysisType::Auto => {
+                format!("q{:02}_r{:02}", q_ver, r_ver)
+            }
+            CompareAnalysisType::Stage1Stage2Stage3 => {
+                format!("q{:02}_r{:02}_rr{:02}", q_ver, r_ver, rr_ver)
+            }
+        }
+    }
+
     #[test]
     fn test_compare_two_runs() -> Result<(), Box<dyn Error + Send + Sync>> {
-        let q_ver_a: usize = 1;
-        let r_ver_a: usize = 2;
-        let q_ver_b: usize = 1;
-        let r_ver_b: usize = 3;
+        // EDIT HERE AS NEEDED
+        let analysis_type = CompareAnalysisType::Stage1Stage2;
+        let (q_ver_a, r_ver_a, rr_ver_a): (usize, usize, usize) = (1, 2, 1);
+        let (q_ver_b, r_ver_b, rr_ver_b): (usize, usize, usize) = (1, 3, 1);
 
-        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../");
-
+        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
         let base_dir_a = project_root.join("TMP10");
         let base_dir_b = project_root.join("TMP11");
 
-        let target_dir = project_root.join("bin");
-        let output_dir = target_dir.join(
-            format!(
-                "comparison_q{:02}_r{:02}_vs_q{:02}_r{:02}",
-                q_ver_a, r_ver_a, q_ver_b, r_ver_b
-            )
-        );
+        let suffix_a = run_suffix(analysis_type, q_ver_a, r_ver_a, rr_ver_a);
+        let suffix_b = run_suffix(analysis_type, q_ver_b, r_ver_b, rr_ver_b);
 
+        let target_dir = project_root.join("bin");
+        let output_dir = target_dir.join(format!("comparison_{}_vs_{}", suffix_a, suffix_b));
         println!("output_dir: {:?}", output_dir);
 
         let args = CompareArgs {
-            summary_dir_a: base_dir_a.join(format!("post_training_analysis_q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            parquet_dir_a: base_dir_a.join(format!("parquet_metrics_q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            summary_dir_b: base_dir_b.join(format!("post_training_analysis_q{:02}_r{:02}", q_ver_b, r_ver_b)),
-            parquet_dir_b: base_dir_b.join(format!("parquet_metrics_q{:02}_r{:02}", q_ver_b, r_ver_b)),
+            summary_dir_a: base_dir_a.join(format!("post_training_analysis_{}", suffix_a)),
+            parquet_dir_a: base_dir_a.join(format!("parquet_metrics_{}", suffix_a)),
+            summary_dir_b: base_dir_b.join(format!("post_training_analysis_{}", suffix_b)),
+            parquet_dir_b: base_dir_b.join(format!("parquet_metrics_{}", suffix_b)),
             output_dir: output_dir.clone(),
-            label_a: Some(format!("q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            label_b: Some(format!("q{:02}_r{:02}", q_ver_b, r_ver_b)),
+            label_a: Some(suffix_a),
+            label_b: Some(suffix_b),
             alpha: 0.05,
+            analysis_type,
         };
 
-        // Only execute if both directories exist on disk
         if args.summary_dir_a.is_dir() && args.summary_dir_b.is_dir() {
             compare_post_training_runs(&args)?;
         } else {
@@ -2173,7 +3310,6 @@ mod compare_post_training_analysis {
             );
         }
 
-        // Verify both output JSON files were created and Model 1 (q01_r01) is kept over Model 2 (q02_r02)
         let conclusions_path = output_dir.join("summary_conclusions.json");
         let metrics_path = output_dir.join("summary_metrics.json");
         assert!(conclusions_path.is_file(), "summary_conclusions.json should exist");
@@ -2184,7 +3320,6 @@ mod compare_post_training_analysis {
         let verdict = conclusions_json["comparison_metadata"]["overall_verdict"]
             .as_str()
             .unwrap_or("");
-
         println!("Test Verdict: {}", verdict);
 
         Ok(())
@@ -2197,19 +3332,13 @@ mod compare_post_training_analysis {
         let q_ver_b: usize = 2;
         let r_ver_b: usize = 2;
 
-        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../");
-
+        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
         let base_dir = project_root.join("inference_src/test/rust/resources/post_training_comparison_test");
-
         let target_dir = project_root.join("inference_src/main/rust/target/debug");
-        let output_dir = target_dir.join(
-            format!(
-                "comparison_q{:02}_r{:02}_vs_q{:02}_r{:02}",
-                q_ver_a, r_ver_a, q_ver_b, r_ver_b
-            )
-        );
-
+        let output_dir = target_dir.join(format!(
+            "comparison_q{:02}_r{:02}_vs_q{:02}_r{:02}",
+            q_ver_a, r_ver_a, q_ver_b, r_ver_b
+        ));
 
         let args = CompareArgs {
             summary_dir_a: base_dir.join(format!("post_training_analysis_q{:02}_r{:02}", q_ver_a, r_ver_a)),
@@ -2220,19 +3349,19 @@ mod compare_post_training_analysis {
             label_a: Some(format!("q{:02}_r{:02}", q_ver_a, r_ver_a)),
             label_b: Some(format!("q{:02}_r{:02}", q_ver_b, r_ver_b)),
             alpha: 0.05,
+            analysis_type: CompareAnalysisType::Auto,
         };
 
-        // Only execute if both directories exist on disk
         if args.summary_dir_a.is_dir() && args.summary_dir_b.is_dir() {
             compare_post_training_runs(&args)?;
         } else {
             println!(
-                "Skipping test_compare_two_runs: {:?} or {:?} not yet generated.",
+                "Skipping test_test_data: {:?} or {:?} not yet generated.",
                 args.summary_dir_a, args.summary_dir_b
             );
+            return Ok(());
         }
 
-        // Verify both output JSON files were created and Model 1 (q01_r01) is kept over Model 2 (q02_r02)
         let conclusions_path = output_dir.join("summary_conclusions.json");
         let metrics_path = output_dir.join("summary_metrics.json");
         assert!(conclusions_path.is_file(), "summary_conclusions.json should exist");
