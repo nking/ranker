@@ -7,10 +7,16 @@
 //!   - Stage 2 (`Stage1Stage2`): + GATv2 Graph Ranker (@20)
 //!   - Stage 3 (`Stage1Stage2Stage3`): + Qwen2.5-0.5B-Instruct Reranker (@eval_top_k, e.g., @5)
 //!
-//! All warm-user forward passes run once per stage and are reused across every
-//! metric suite. Per-user and per-item Parquet tables are exported alongside JSON
-//! summaries so `compare_post_training_analysis.rs` can run paired statistical
-//! significance tests across model versions.
+//! Architecture & Testability:
+//!   - All warm-user forward passes run once per stage and are reused across every
+//!     metric suite.
+//!   - Pure offline metric calculators accept `&EvalDataContext` (DataFrames +
+//!     catalog embeddings, zero gRPC clients), enabling fast synthetic unit tests
+//!     without running TFS/Triton servers:
+//!         `cargo test --test post_training_analysis unit_tests`
+//!   - Per-user and per-item Parquet tables are exported alongside JSON summaries
+//!     so `compare_post_training_analysis.rs` can run paired statistical significance
+//!     tests across model versions.
 //!
 //! ----------------------------------------------------------------------------
 //! SUMMARY OF GENERATED OUTPUTS & FIGURES
@@ -54,139 +60,75 @@
 //! ----------------------------------------------------------------------------
 //!
 //! 1. DATA SHIFT ANALYSIS (`data_shifts.json`)
-//!    - Computes catalog movie-tier proportions and splits of the joint distribution P(X, Y)
-//!      across `train`, `val`, and `test`: marginal item exposure P(X), conditional hit rate
-//!      P(Y=1|X) (raw & normalized), positive prior P(Y=1), and positive tier distributions
-//!      P(X|Y=1) for both movie tiers and user tiers.
-//!    - Drift is measured with normalized 1D Earth Mover's Distance (Wasserstein-1 in [0, 1])
-//!      over the 3 ordinal tiers:
-//!        * < 0.015  : Excellent stability across splits.
-//!        * 0.015–0.04: Moderate drift (normal for temporal splits).
-//!        * >= 0.04  : High drift warning (evaluation may reflect distribution shift).
+//!    - Computes catalog movie-tier proportions and splits of P(X, Y) across `train`, `val`,
+//!      and `test`: P(X), P(Y=1|X) (raw & normalized), P(Y=1), and P(X|Y=1) for movie & user tiers.
+//!    - Normalized 1D Earth Mover's Distance (Wasserstein-1 in [0, 1]) over ordinal tiers:
+//!        * < 0.015: Excellent stability | 0.015-0.04: Moderate temporal drift | >= 0.04: High drift
 //!        * Catalog -> Train EMD > 0.025: Expected head-item concentration in organic ratings.
-//!    - Shift Taxonomy: flags
-//!           Covariate shift (P(X) changes, P(Y|X) stable),
-//!           Label shift (P(Y) changes, P(X|Y) stable),
-//!           Concept shift (P(Y|X) changes, P(X) stable), and
-//!           Manifestation shift (P(X|Y) changes, P(Y) stable).
+//!    - Flags Covariate, Label, Concept, and Manifestation shifts.
 //!
 //! 2. STRATIFIED ACCURACY & RANKING (`stratified_metrics.json`)
-//!    - Recall@K: Fraction of a user's held-out test positives captured in the top-K slate.
-//!      Sets the hard ceiling for downstream stages (Stage-1 @100 -> Stage-2 @20 -> Stage-3 @5).
-//!    - Precision@K: Fraction of the top-K slate that is relevant (hits / K).
-//!    - NDCG@K: Position-weighted ranking quality normalized by Ideal DCG (1/log2(rank+1)).
-//!      Primary headline metric for Stage-2 and Stage-3 ordering quality.
-//!    - MRR@K: Mean reciprocal rank (1 / rank of first hit). Measures surfacing speed:
-//!      > 0.50 means first hit averages within top-2; > 0.20 within top-5; <= 0.20 slow.
-//!    - Random Baselines: Hypergeometric expected random Recall (K/M), Precision (N_pos/M),
-//!      and NDCG. > 3x random indicates strong semantic signal.
-//!    - Stratification:
-//!      * User Tiers (0=Power, 1=Mid, 2=Light): Power > Light confirms history utilization;
-//!        strong Tier-2 performance indicates good light-user generalization.
-//!      * Movie Tiers (0=Head, 1=Torso, 2=Tail): Masked to users with positives in each tier.
-//!        Head >> Tail (> 1.5x) signals popularity bias; strong Torso/Tail NDCG shows discovery.
+//!    - Recall@K, Precision@K, NDCG@K, MRR@K vs. hypergeometric random baselines (> 3x random =
+//!      strong signal), stratified by User Tier (0=Power, 1=Mid, 2=Light) and Movie Tier
+//!      (0=Head, 1=Torso, 2=Tail; masked to users with positives in each tier).
 //!
 //! 3. COVERAGE, GINI, SHANNON ENTROPY & LORENZ CURVE (`coverage.json`, `coverage_plots/`)
-//!    - Coverage@K: Unique recommended movies / catalog size (full, per movie tier, per user
-//!      tier, and user_tier x movie_tier). Higher = broader inventory utilization.
-//!    - Unbiased Gini Coefficient [0, 1]: Dispersion of item impression counts across the FULL
-//!      catalog (including 0-impression items), scaled by n/(n-1) so 0 = perfect equality and
-//!      1 = single item gets 100% of slots.
-//!        * > 0.90  : Severe popularity echo chamber.
-//!        * 0.45–0.90: Healthy balance of relevance and exploration.
-//!        * < 0.45  : Very uniform exposure (check if popularity suppression hurts accuracy).
-//!      Reported globally, within each movie tier, and per user tier (both raw and
-//!      sample-size-equalized via deterministic Knuth-hash subsampling to remove cohort-N bias).
-//!    - Normalized Shannon Entropy [0, 1] & Effective Catalog Size exp(H): Equivalent number
-//!      of items receiving uniform traffic. Higher = richer effective inventory.
-//!    - Lorenz Shares:
-//!      * Bottom-80% Share: Impression share going to the least-recommended 80% of items
-//!        (< 5% dead tail, 5–15% moderate tail, > 15% strong tail).
-//!      * Top-10% Share: Impression share consumed by the top 10% (> 75% head-heavy).
+//!    - Catalog coverage (global, per movie/user tier, and cross-tier), unbiased Gini [0, 1]
+//!      (n/(n-1) scaled over full catalog including 0-count items; > 0.90 echo chamber,
+//!      0.45-0.90 healthy balance, < 0.45 very uniform), normalized Shannon entropy [0, 1],
+//!      Effective Catalog Size exp(H), sample-size-equalized user-tier Gini, and Lorenz shares
+//!      (bottom-80% < 5% dead tail / > 15% strong tail; top-10% > 75% head-heavy).
 //!
 //! 4. POPULARITY BIAS & LOG-POPULARITY AMPLIFICATION (`popularity_bias.json`)
-//!    - Raw Popularity Delta (`rec_mean_pop - hist_mean_pop`): Compares mean training count
-//!      of recommended items against each user's organic history (-10%..+5% calibrated,
-//!      > +25% severe amplification, < -10% niche exploration).
-//!    - Log-Popularity Amplification (`retrieved_log_pop / ground_truth_log_pop`, where
-//!      `log_pop = log2(1 + pos_train_count)`): Compares recommended slates against held-out
-//!      test positives (reduces Zipfian blockbuster outlier distortion):
-//!        * > 1.15x           : High popularity bias (amplifies mainstream items).
-//!        * 0.85x – 1.15x     : Neutral / well-calibrated to natural consumption.
-//!        * 0.55x – 0.85x     : Log-Q tail exploration (reaches deeper into torso/tail).
-//!        * < 0.55x or Δ < -3 : Aggressive popularity suppression.
+//!    - Raw delta (`rec_mean_pop - hist_mean_pop`) and log2(1 + pos_train_count) amplification
+//!      ratio (`retrieved_log_pop / ground_truth_log_pop`: > 1.15x high bias, 0.85-1.15x neutral,
+//!      0.55-0.85x Log-Q tail exploration, < 0.55x aggressive suppression).
 //!
 //! 5. INTER-LIST & INTRA-LIST DIVERSITY (`diversity_metrics.json`)
-//!    - Inter-List Diversity (1 - Mean Pairwise Jaccard): Measures cross-user personalization
-//!      (> 0.90 high personalization, 0.60–0.90 moderate, < 0.60 homogenized slates).
-//!      Benchmarked against the analytical hypergeometric random Jaccard floor K/(2M - K):
-//!      `jaccard_multiplier_vs_random` < 4x = hyper-personalized, 4–15x = moderate, >= 15x =
-//!      high catalog homogenization.
-//!    - Intra-List Diversity (ILD, mean pairwise cosine distance 1 - cos(m_i, m_j) within a
-//!      slate): Measures topical breadth (< 0.10 monotonous, > 0.35 high breadth).
-//!      Benchmarked against 200 deterministic Monte Carlo random catalog slates:
-//!      `ild_diversity_ratio` < 0.20 = extreme clustering, 0.20–0.50 = focused targeting,
-//!      >= 0.50 = broad semantic pool.
+//!    - Inter-List Diversity (1 - Mean Pairwise Jaccard) benchmarked against analytical random
+//!      Jaccard floor K/(2M - K) (`jaccard_multiplier_vs_random`: < 4x hyper-personalized,
+//!      4-15x moderate, >= 15x homogenized).
+//!    - Intra-List Diversity (mean pairwise cosine distance within slate) benchmarked against
+//!      200 deterministic Monte Carlo random slates (`ild_diversity_ratio`: < 0.20 extreme
+//!      clustering, 0.20-0.50 focused, >= 0.50 broad).
 //!
-//! 6. RETRIEVAL HUBNESS & STAGE-2 CONTEXTUAL HUBNESS (`embedding_hubness.json`,
-//!    `contextual_hubness_k_<K>.json`)
-//!    - Retrieval Hubness: 3rd moment skewness of item recommendation counts N_k, max N_k
-//!      (> 50% of users = critical hub alert), user slate exposure (`avg_slate_nk`), and
-//!      Pearson correlation r between N_k and similarity to the global user centroid.
-//!      Skewness > 5.0 with r > 0.50 diagnoses geometric collapse into universal attractors.
-//!    - Contextual Hubness (Stage-2 GATv2): Cosine similarity between contextualized user and
-//!      candidate embeddings (`> 0.90` severe GNN oversmoothing, `0.70–0.90` moderate
-//!      anisotropy, `<= 0.70` healthy expressivity), plus Power vs. Light anisotropy gap.
+//! 6. RETRIEVAL HUBNESS & STAGE-2 CONTEXTUAL HUBNESS
+//!    - Retrieval N_k skewness (> 5.0 with centroid r > 0.50 = universal attractors), max N_k,
+//!      and Stage-2 GATv2 anisotropy (> 0.90 severe oversmoothing, <= 0.70 healthy expressivity).
 //!
-//! 7. HYPERSPHERE GEOMETRY: UNIFORMITY, ALIGNMENT & INTRINSIC k-NN HUBNESS
-//!    (`hypersphere_geometry.json`)
-//!    - Evaluated on Stage-1 TwoTower vectors and (when active) Stage-2 GATv2 centroids.
-//!    - Wang & Isola Log-Uniformity (t = 2.0): log E[exp(-t ||x_i - x_j||^2)] on S^(d-1).
-//!      Lower (more negative) = better dispersion across the hypersphere:
-//!        * Movies: < -2.5 healthy dispersion, -2.5..-1.0 moderate, > -1.0 item collapse.
-//!        * Users : > -2.0 manifold collapse; Power > Light + 0.35 flags power-user collapse.
-//!    - Positive-Pair Alignment: E[||u - m||^2] = E[2 - 2<u, m>] over held-out test positives
-//!      (0.0 = identical, 2.0 = orthogonal/random, 4.0 = opposite):
-//!        * 0.70 – 1.65: Healthy multi-interest alignment.
-//!        * > 1.65     : Weak alignment (poor proximity to held-out positives).
-//!        * < 0.70     : Overfit / narrow cone warning.
-//!    - Intrinsic k-NN Hubness (k = 20): Occurrence count N_20(i) in movie-movie cosine k-NN.
-//!      Skewness > 2.0 flags hub dominance; `antihub_pct` (N_20 == 0) measures orphaned items.
+//! 7. HYPERSPHERE GEOMETRY (`hypersphere_geometry.json`)
+//!    - Wang & Isola Log-Uniformity (t=2.0; lower/more negative = better spread), positive-pair
+//!      Alignment E[||u - m||^2] (0.70-1.65 healthy multi-interest, > 1.65 weak, < 0.70 overfit),
+//!      and intrinsic k=20 movie k-NN hubness (skewness > 2.0 hub dominance, anti-hub % orphans).
 //!
-//! 8. SPHERICAL FIDELITY & CROSS-MODALITY GEOMETRY (`gatv2_spherical_fidelity.json`,
-//!    `twotower_embedding_diagnostics.json`, `embedding_plots/*.png`)
-//!    - GATv2 Spherical Fidelity: Measures how tightly an entity's multi-context GATv2 vectors
-//!      cluster around its L2 centroid via Mean Resultant Length R_bar in [0, 1]
-//!      (>= 0.90 high stability, 0.75–0.90 moderate contextual adaptation, < 0.75 polysemous),
-//!      spherical variance (1 - R_bar), vMF concentration kappa, and geodesic mean/P90/MAD angles.
-//!    - Cross-Modality Geometry: Modality Centroid Gap ||u_bar - m_bar||_2 quantifies global
-//!      cone offset between user and movie embeddings; `user_top1_movie_sim` &
-//!      `user_top15_movie_sim` quantify practical retrieval alignment on S^(d-1).
-//!    - Reading the Joint Plots: Use the *Catalog-Anchored Bipartite UMAP* to judge true
-//!      User->Movie neighborhood overlap, *Raw Stacked UMAP* to visualize native modality gap,
-//!      and *Modality-Centered UMAP/t-SNE* to inspect shared semantic structure after removing
-//!      global centroid translation.
+//! 8. SPHERICAL FIDELITY & CROSS-MODALITY GEOMETRY
+//!    - GATv2 Mean Resultant Length R_bar (>= 0.90 stable, 0.75-0.90 contextual adaptation,
+//!      < 0.75 polysemous), vMF kappa, geodesic angles, Modality Centroid Gap ||u_bar - m_bar||_2,
+//!      and Mean User->Top1/Top15 Cosine Similarity.
 //!
-//! 9. STAGE-TO-STAGE RANK AGREEMENT, CHURN & STAGE-3 RERANKER LIFT
-//!    (`rank_agreement_k_*.json`, `reranker_diagnostics.json`)
-//!    - Overlap@K (< 0.20 massive churn, 0.20–0.80 moderate, > 0.80 fine-tuning) and Spearman
-//!      rank correlation rho over surviving items (< 0.30 aggressive re-ordering, > 0.80 tight).
-//!      Always read alongside NDCG lift: high churn + positive lift = effective filtering.
-//!    - Stage-3 Diagnostics: Reports quantization mode, latency (ms/query), cold-start fallback
-//!      rate (`reranked_indicator == 0` when watch history is empty), NDCG/MRR deltas, and
-//!      per-query Win / Loss / Net-Win rates (overall and reranked-only cohort).
+//! 9. RANK AGREEMENT, CHURN & STAGE-3 RERANKER DIAGNOSTICS
+//!    - Stage-1->2 and Stage-2->3 Overlap@K, Spearman rho, Stage-3 latency, cold-start fallback
+//!      rate, and Reranked-Only NDCG/MRR deltas + Net Win Rate.
 //!
 //! 10. COLD-START ITEM & USER SIMULATIONS (`stratified_metrics_cold_start_*.json`)
-//!    - Cold-Start Movies: ~501 tier-stratified test movies re-encoded with OOV=0 ID (genres
-//!      only) and appended as phantom IDs; evaluated through all active stages (Stage-3 sees
-//!      real title/genres alongside cold-start Stage-2 representations).
-//!      Retention vs. warm Recall@100: >= 85% resilient, 60–85% moderate drop, < 60% ID overfit.
-//!    - Cold-Start Users: ~501 tier-stratified users with OOV=0 ID (demographics only) and
-//!      empty watch history. Retention >= 65% indicates strong demographic generalization;
-//!      Stage-2 stability checks zero-history graph robustness; Stage-3 exercises its instant
-//!      Stage-2 fallback path (`reranked_indicator == 0`).
+//!    - OOV=0 phantom movies (>= 85% Recall@100 retention = resilient) and OOV=0 zero-history
+//!      users (>= 65% retention = strong demographic generalization).
 //! ============================================================================
-
+//!
+//!  USAGE:
+//!    Full TestHarness run only:
+//!        cargo test --release --test post_training_analysis post_training_analysis::test_analysis -- --exact --nocapture
+//!        uses the q_ver, r_ver, rr_ver, analysis_type, and reranker_batch_size settings at the
+//!        top of TestHarness::new() and writes to bin/post_training_analysis_<suffix>/
+//!        and bin/parquet_metrics_<suffix>/
+//!
+//!    Fast synthetic unit tests only (no TFS/Triton servers required):
+//!        cargo test --test post_training_analysis unit_tests -- --nocapture
+//!
+//!     Both together:
+//!         cargo test --release --test post_training_analysis -- --nocapture
+//!
+//! =============================================================================
 
 use std::path::PathBuf;
 use std::{fs, io};
@@ -244,6 +186,26 @@ impl AnalysisType {
 enum CandidateType {
     HardNegatives,
     ANN,
+}
+
+/// Pure-data evaluation context decoupled from live gRPC/Orchestrator clients.
+/// Allows every offline metric, shift, hubness, and geometry calculator to be
+/// unit-tested directly against synthetic in-memory DataFrames and embeddings.
+#[derive(Clone)]
+struct EvalDataContext {
+    train_history_df: LazyFrame,
+    pos_train_df: LazyFrame,
+    full_train_df: LazyFrame,
+    pos_val_df: LazyFrame,
+    full_val_df: LazyFrame,
+    pos_test_df: LazyFrame,
+    full_test_df: LazyFrame,
+    has_full_test_split: bool,
+    movie_tiers_df: LazyFrame,
+    user_tiers_df: LazyFrame,
+    movie_catalog_embs: Vec<f32>,
+    movie_id_offset_to_0: usize,
+    tower_embed_len: usize,
 }
 
 struct TestHarness {
@@ -454,6 +416,29 @@ impl TestHarness {
         }
     }
 
+    /// Extracts a pure-data `EvalDataContext` snapshot (cloning the movie catalog
+    /// embedding buffer once) so all offline metric calculators run without touching
+    /// live gRPC clients and can be unit-tested independently.
+    fn to_eval_data_context(&self) -> EvalDataContext {
+        let (movie_catalog_embs, movie_id_offset_to_0) =
+            self.orchestrator._get_movies_embedding_catalog();
+        EvalDataContext {
+            train_history_df: self.train_history_df.clone(),
+            pos_train_df: self.pos_train_df.clone(),
+            full_train_df: self.full_train_df.clone(),
+            pos_val_df: self.pos_val_df.clone(),
+            full_val_df: self.full_val_df.clone(),
+            pos_test_df: self.pos_test_df.clone(),
+            full_test_df: self.full_test_df.clone(),
+            has_full_test_split: self.has_full_test_split,
+            movie_tiers_df: self.movie_tiers_df.clone(),
+            user_tiers_df: self.user_tiers_df.clone(),
+            movie_catalog_embs,
+            movie_id_offset_to_0,
+            tower_embed_len: self.tower_embed_len,
+        }
+    }
+
     fn output_dir_suffix(&self) -> String {
         match self.analysis_type {
             AnalysisType::Stage1 => format!("q{:02}", self.query_version_num),
@@ -557,6 +542,51 @@ mod post_training_analysis {
         pub user_top1_movie_sim: f64,
         /// Mean over users of average cosine similarity to their top-15 nearest movies
         pub user_top15_movie_sim: f64,
+    }
+
+    // =========================================================================
+    // RUNTIME INVARIANT & JOIN-CARDINALITY ASSERTION HELPERS
+    // =========================================================================
+
+    fn assert_all_finite(metrics: &HashMap<String, f64>, context: &str) {
+        for (k, &v) in metrics {
+            assert!(
+                v.is_finite(),
+                "[Invariant Failed: {}] Non-finite metric '{}' = {}",
+                context,
+                k,
+                v
+            );
+        }
+    }
+
+    fn assert_unit_interval(val: f64, name: &str, context: &str) {
+        assert!(
+            val.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&val),
+            "[Invariant Failed: {}] Expected '{}' in [0, 1], got {}",
+            context,
+            name,
+            val
+        );
+    }
+
+    fn assert_join_preserved_rows(expected: usize, actual: usize, context: &str) {
+        assert_eq!(
+            expected, actual,
+            "[Join Cardinality Invariant Failed: {}] Row count changed across left_join (expected {}, got {}) — check for duplicate keys in tier/catalog tables",
+            context, expected, actual
+        );
+    }
+
+    fn assert_unique_key_column(df: &DataFrame, key_col: &str, context: &str) -> PolarsResult<()> {
+        let n_rows = df.height();
+        let n_uniq = df.column(key_col)?.n_unique()?;
+        assert_eq!(
+            n_rows, n_uniq,
+            "[Key Uniqueness Invariant Failed: {}] Column '{}' has {} rows but only {} unique values",
+            context, key_col, n_rows, n_uniq
+        );
+        Ok(())
     }
 
     // =========================================================================
@@ -1306,11 +1336,14 @@ mod post_training_analysis {
         // =====================================================================
         // COMPUTE ALL METRIC SUITES FROM CACHED FORWARD PASSES
         // =====================================================================
-        let data_shifts = calc_data_shifts(harness, summary_output_dir)?;
+        let eval_ctx = harness.to_eval_data_context();
+        let catalog_size = ranker_metadata.num_catalog_movies;
+
+        let data_shifts = calc_data_shifts(&eval_ctx, summary_output_dir)?;
 
         let base_metrics = calc_and_write(
-            harness,
-            &ranker_metadata,
+            &eval_ctx,
+            catalog_size,
             &user_gt_counts,
             &eval_slates,
             parquet_output_dir,
@@ -1322,8 +1355,8 @@ mod post_training_analysis {
         .await?;
 
         let coverage = calc_and_write(
-            harness,
-            &ranker_metadata,
+            &eval_ctx,
+            catalog_size,
             &user_gt_counts,
             &eval_slates,
             parquet_output_dir,
@@ -1335,8 +1368,8 @@ mod post_training_analysis {
         .await?;
 
         let pop_bias = calc_and_write(
-            harness,
-            &ranker_metadata,
+            &eval_ctx,
+            catalog_size,
             &user_gt_counts,
             &eval_slates,
             parquet_output_dir,
@@ -1348,8 +1381,8 @@ mod post_training_analysis {
         .await?;
 
         let diversity = calc_and_write(
-            harness,
-            &ranker_metadata,
+            &eval_ctx,
+            catalog_size,
             &user_gt_counts,
             &eval_slates,
             parquet_output_dir,
@@ -1361,8 +1394,8 @@ mod post_training_analysis {
         .await?;
 
         let emb_hubness = calc_and_write(
-            harness,
-            &ranker_metadata,
+            &eval_ctx,
+            catalog_size,
             &user_gt_counts,
             &eval_slates,
             parquet_output_dir,
@@ -1377,7 +1410,7 @@ mod post_training_analysis {
         let ctx_hubness: Option<serde_json::Value> = if let Some(s2) = stage2.as_ref() {
             Some(
                 contextual_hubness(
-                    harness,
+                    &eval_ctx,
                     &stage1.user_ids,
                     s2,
                     parquet_output_dir,
@@ -1432,7 +1465,7 @@ mod post_training_analysis {
         let reranker_diagnostics: Option<serde_json::Value> = if let Some(s3) = stage3.as_ref() {
             Some(
                 calc_reranker_diagnostics(
-                    harness,
+                    &eval_ctx,
                     s3,
                     &user_gt_counts,
                     parquet_output_dir,
@@ -1475,6 +1508,7 @@ mod post_training_analysis {
         // plus GATv2 spherical fidelity, cross-modality gap & geometry in >= Stage2)
         let (embedding_diagnostics, hypersphere_geometry) = calc_embedding_diagnostics(
             harness,
+            &eval_ctx,
             &stage1,
             &ranker_metadata,
             parquet_output_dir,
@@ -1533,7 +1567,7 @@ mod post_training_analysis {
     // =========================================================================
 
     async fn calc_reranker_diagnostics(
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         stage3: &Stage3Output,
         user_gt_counts: &LazyFrame,
         parquet_output_dir: &str,
@@ -1543,7 +1577,7 @@ mod post_training_analysis {
         let n_users = stage3.user_ids.len();
 
         // Build per-user ground truth movie set from `pos_test_df`
-        let pos_df = harness
+        let pos_df = ctx
             .pos_test_df
             .clone()
             .select([
@@ -1582,9 +1616,10 @@ mod post_training_analysis {
 
         let ids_df = df!("user_id" => &stage3.user_ids)?.lazy();
         let tiers_df = ids_df
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .with_columns([col("user_tier").cast(DataType::Int32).fill_null(lit(2i32))])
             .collect()?;
+        assert_join_preserved_rows(n_users, tiers_df.height(), "calc_reranker_diagnostics:user_tiers");
         let user_tiers: Vec<i32> = tiers_df
             .column("user_tier")?
             .i32()?
@@ -1730,6 +1765,10 @@ mod post_training_analysis {
                 k, rr_only_ndcg_delta, rr_only_win * 100.0, rr_only_loss * 100.0
             ));
         }
+
+        assert_eq!(n_reranked + n_fallback, n_users);
+        assert_unit_interval(fallback_rate, "cold_start_fallback_rate", "calc_reranker_diagnostics");
+        assert_all_finite(&metrics_map, "calc_reranker_diagnostics");
 
         let payload = serde_json::json!({
             "quantize_mode": stage3.quantize_mode,
@@ -2373,7 +2412,7 @@ mod post_training_analysis {
     // =========================================================================
 
     async fn contextual_hubness(
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         user_ids: &[i32],
         stage2: &Stage2Output,
         parquet_output_dir: &str,
@@ -2421,7 +2460,7 @@ mod post_training_analysis {
             col("similarity_to_user").mean().alias("avg_sim_to_user"),
         ]);
 
-        let mut full_item_df = harness
+        let mut full_item_df = ctx
             .movie_tiers_df
             .clone()
             .select([col("movie_id"), col("movie_tier")])
@@ -2453,8 +2492,9 @@ mod post_training_analysis {
                 col("retrieval_count").cast(DataType::Float64).mean().alias("avg_slate_nk"),
                 col("similarity_to_user").mean().alias("avg_slate_anisotropy"),
             ])
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .collect()?;
+        assert_join_preserved_rows(n_users, user_hub_df.height(), "contextual_hubness:user_hub_df");
 
         let user_parquet_path = Path::new(parquet_output_dir)
             .join(format!("contextual_hubness_user_stats_k_{}_{}.parquet", eval_k, tag));
@@ -2530,6 +2570,8 @@ mod post_training_analysis {
             ));
         }
 
+        assert_all_finite(&agg_res, "contextual_hubness");
+
         let summary_payload = serde_json::json!({
             "metrics": agg_res,
             "automated_conclusions": conclusions
@@ -2548,8 +2590,8 @@ mod post_training_analysis {
 
     #[allow(clippy::too_many_arguments)]
     async fn calc_and_write(
-        harness: &TestHarness,
-        ranker_metadata: &Arc<RankerModelMetadata>,
+        ctx: &EvalDataContext,
+        catalog_size: usize,
         user_gt_counts: &LazyFrame,
         slates: &[EvalSlate<'_>],
         parquet_output_dir: &str,
@@ -2559,7 +2601,7 @@ mod post_training_analysis {
         metric_func: impl Fn(
             usize,
             usize,
-            &TestHarness,
+            &EvalDataContext,
             &LazyFrame,
             &[i32],
             &[f32],
@@ -2574,8 +2616,8 @@ mod post_training_analysis {
         for slate in slates {
             let (res, concl) = metric_func(
                 slate.k,
-                ranker_metadata.num_catalog_movies,
-                harness,
+                catalog_size,
+                ctx,
                 user_gt_counts,
                 slate.user_ids,
                 slate.user_embeddings,
@@ -2643,22 +2685,25 @@ mod post_training_analysis {
     }
 
     fn calc_data_shifts(
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         summary_output_dir: &str,
     ) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
         let mut res = serde_json::Map::new();
 
-        let movie_tiers_clean = harness.movie_tiers_df.clone().select([
+        let movie_tiers_clean = ctx.movie_tiers_df.clone().select([
             col("movie_id").cast(DataType::Int32),
             col("movie_tier").cast(DataType::Int32),
         ]);
-        let user_tiers_clean = harness.user_tiers_df.clone().select([
+        let user_tiers_clean = ctx.user_tiers_df.clone().select([
             col("user_id").cast(DataType::Int32),
             col("user_tier").cast(DataType::Int32),
         ]);
 
-        // Catalog baseline movie tier distribution
+        // Catalog baseline movie tier distribution + uniqueness invariants
         let cat_df = movie_tiers_clean.clone().collect()?;
+        assert_unique_key_column(&cat_df, "movie_id", "calc_data_shifts:movie_tiers_df")?;
+        let user_cat_df = user_tiers_clean.clone().collect()?;
+        assert_unique_key_column(&user_cat_df, "user_id", "calc_data_shifts:user_tiers_df")?;
         let cat_counts = count_by_tier_col(&cat_df, "movie_tier")?;
         let cat_fracs = normalize_tier_counts([
             cat_counts[0] as f64,
@@ -2677,7 +2722,7 @@ mod post_training_analysis {
         );
         res.insert(
             "has_full_test_split".to_string(),
-            serde_json::json!(harness.has_full_test_split),
+            serde_json::json!(ctx.has_full_test_split),
         );
 
         let mut p_x_map: HashMap<&str, [f64; 3]> = HashMap::new();
@@ -2688,9 +2733,9 @@ mod post_training_analysis {
         movie_dist_map.insert("catalog", cat_fracs);
 
         let splits: [(&str, &LazyFrame, &LazyFrame); 3] = [
-            ("train", &harness.full_train_df, &harness.pos_train_df),
-            ("val", &harness.full_val_df, &harness.pos_val_df),
-            ("test", &harness.full_test_df, &harness.pos_test_df),
+            ("train", &ctx.full_train_df, &ctx.pos_train_df),
+            ("val", &ctx.full_val_df, &ctx.pos_val_df),
+            ("test", &ctx.full_test_df, &ctx.pos_test_df),
         ];
 
         for (name, full_lf, pos_lf) in splits {
@@ -2833,9 +2878,18 @@ mod post_training_analysis {
             );
         }
 
+        // Invariant checks on all EMDs and P(Y=1) priors
+        for (k_name, v) in &res {
+            if k_name.contains("_emd_") || k_name.starts_with("P_Y_") {
+                if let Some(f) = v.as_f64() {
+                    assert_unit_interval(f, k_name, "calc_data_shifts");
+                }
+            }
+        }
+
         // Automated Conclusions (exact parity with retrieval_post_training_analysis.py)
         let mut conclusions: Vec<String> = Vec::new();
-        if !harness.has_full_test_split {
+        if !ctx.has_full_test_split {
             conclusions.push(
                 "DATA SHIFT NOTE: `test_3` / `test_disliked` URIs were absent from `ratings_map`; test P(X), P(Y=1), and P(Y=1|X) reflect `test_liked` only."
                     .to_string(),
@@ -3004,7 +3058,7 @@ mod post_training_analysis {
     pub fn _coverage_and_gini(
         k: usize,                    // either num_candidates or top_k
         catalog_size: usize,         // number of catalog movies
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         _user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...] for tier being movie_tiers 0, 1, 2
         user_ids: &[i32],            // shape: (n_users)
         _user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -3032,12 +3086,13 @@ mod post_training_analysis {
         )?.lazy();
 
         let mut joined_df = retrieval_df
-            .left_join(harness.movie_tiers_df.clone(), col("movie_id"), col("movie_id"))
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.movie_tiers_df.clone(), col("movie_id"), col("movie_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .collect()?;
+        assert_join_preserved_rows(n_users * k, joined_df.height(), "_coverage_and_gini:joined_df");
 
         // Evaluate catalog counts per tier once
-        let mt_collected = harness.movie_tiers_df.clone().collect()?;
+        let mt_collected = ctx.movie_tiers_df.clone().collect()?;
         let mt_series = mt_collected.column("movie_tier")?.i32()?;
         let mut cat_counts = vec![0.0; 3];
         for t in 0..=2 {
@@ -3078,7 +3133,7 @@ mod post_training_analysis {
         // --- GINI COEFFICIENT, SHANNON ENTROPY & LORENZ CURVE CALCS ---
 
         // Create base item frequency frame against the FULL catalog (deterministic tie-break by movie_id)
-        let mut freq_df = harness.movie_tiers_df.clone()
+        let mut freq_df = ctx.movie_tiers_df.clone()
             .select([col("movie_id").cast(DataType::Int32), col("movie_tier").cast(DataType::Int32)])
             .left_join(
                 joined_df.clone().lazy().group_by([col("movie_id")]).agg([len().alias("retrieval_count")]),
@@ -3251,7 +3306,7 @@ mod post_training_analysis {
         for u_tier in 0..=2_i32 {
             let tier_retrievals = joined_df.filter(&joined_df.column("user_tier")?.i32()?.equal(u_tier))?;
 
-            let u_tier_freq = harness.movie_tiers_df.clone().select([col("movie_id").cast(DataType::Int32)])
+            let u_tier_freq = ctx.movie_tiers_df.clone().select([col("movie_id").cast(DataType::Int32)])
                 .left_join(
                     tier_retrievals.clone().lazy().group_by([col("movie_id")]).agg([len().alias("u_retrieval_count")]),
                     col("movie_id"),
@@ -3267,7 +3322,7 @@ mod post_training_analysis {
             if min_tier_users > 0 && tier_unique_users[u_tier as usize].len() >= min_tier_users {
                 let sampled_slice = &tier_unique_users[u_tier as usize][..min_tier_users];
                 let sampled_df = df!("user_id" => sampled_slice)?.lazy();
-                let eq_freq_df = harness.movie_tiers_df.clone().select([col("movie_id").cast(DataType::Int32)])
+                let eq_freq_df = ctx.movie_tiers_df.clone().select([col("movie_id").cast(DataType::Int32)])
                     .left_join(
                         tier_retrievals
                             .lazy()
@@ -3352,13 +3407,40 @@ mod post_training_analysis {
             }
         }
 
+        if total_recs > 0.0 {
+            assert_unit_interval(full_gini, "full_gini", tag);
+            assert_unit_interval(norm_entropy, "norm_entropy", tag);
+            assert_unit_interval(bottom_80_share, "bottom_80_share", tag);
+            assert_unit_interval(top_10_share, "top_10_share", tag);
+            assert!(
+                bottom_80_share + top_10_share <= 1.0 + 1e-9,
+                "[Invariant Failed: _coverage_and_gini/{}] bottom_80_share ({}) + top_10_share ({}) > 1.0",
+                tag, bottom_80_share, top_10_share
+            );
+            for w in lorenz_curve.windows(2) {
+                assert!(
+                    w[1] + 1e-9 >= w[0],
+                    "[Invariant Failed: _coverage_and_gini/{}] Lorenz curve not monotonic: {} -> {}",
+                    tag, w[0], w[1]
+                );
+            }
+            if let Some(&last_y) = lorenz_curve.last() {
+                assert!(
+                    (last_y - 1.0).abs() <= 1e-6,
+                    "[Invariant Failed: _coverage_and_gini/{}] Lorenz curve end != 1.0 (got {})",
+                    tag, last_y
+                );
+            }
+        }
+        assert_all_finite(&agg_res, &format!("_coverage_and_gini:{}", tag));
+
         Ok((agg_res, conclusions))
     }
 
     pub fn _popularity_bias(
         k: usize,                // either num_candidates or top_k
         _catalog_size: usize,
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         _user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...] for tier being movie_tiers 0, 1, 2
         user_ids: &[i32],            // shape: (n_users)
         _user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -3372,14 +3454,14 @@ mod post_training_analysis {
         let mut conclusions: Vec<String> = Vec::new();
 
         // Calculate Global Item Popularity from Full Training History (raw count)
-        let item_pop_lf = harness.train_history_df.clone()
+        let item_pop_lf = ctx.train_history_df.clone()
             .select([col("movie_id").cast(DataType::Int32)])
             .group_by([col("movie_id")])
             .agg([len().alias("global_pop_count")]);
 
         // Calculate Log2(1 + count) Item Popularity from Positive Training History
         // (exact parity with `retrieval_post_training_analysis.py::evaluate_popularity_bias`)
-        let item_log_pop_lf = harness.pos_train_df.clone()
+        let item_log_pop_lf = ctx.pos_train_df.clone()
             .select([col("movie_id").cast(DataType::Int32)])
             .group_by([col("movie_id")])
             .agg([len().alias("pos_train_pop_count")])
@@ -3419,7 +3501,7 @@ mod post_training_analysis {
             ]);
 
         // Calculate Average Raw Popularity of Organic User History
-        let user_hist_pop_lf = harness.train_history_df.clone()
+        let user_hist_pop_lf = ctx.train_history_df.clone()
             .select([
                 col("user_id").cast(DataType::Int32),
                 col("movie_id").cast(DataType::Int32),
@@ -3429,7 +3511,7 @@ mod post_training_analysis {
             .agg([col("global_pop_count").mean().alias("hist_mean_pop")]);
 
         // Calculate Average Log-Popularity of Ground-Truth Held-Out Test Positives per User
-        let user_gt_log_pop_lf = harness.pos_test_df.clone()
+        let user_gt_log_pop_lf = ctx.pos_test_df.clone()
             .select([
                 col("user_id").cast(DataType::Int32),
                 col("movie_id").cast(DataType::Int32),
@@ -3445,13 +3527,14 @@ mod post_training_analysis {
         let mut user_bias_df = user_rec_pop_lf
             .left_join(user_hist_pop_lf, col("user_id"), col("user_id"))
             .left_join(user_gt_log_pop_lf, col("user_id"), col("user_id"))
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .with_columns([
                 // Positive delta means model amplifies popularity; Negative means model explores niche
                 (col("rec_mean_pop") - col("hist_mean_pop")).alias("pop_bias_delta"),
                 (col("retrieved_log_pop") - col("ground_truth_log_pop")).alias("delta_log_pop"),
             ])
             .collect()?;
+        assert_join_preserved_rows(n_users, user_bias_df.height(), "_popularity_bias:user_bias_df");
 
         // Write User-Level Metrics to Parquet for Pairwise T-Tests
         let parquet_path = Path::new(parquet_output_dir).join(format!("popularity_bias_k_{}_{}.parquet", k, tag));
@@ -3554,6 +3637,8 @@ mod post_training_analysis {
             conclusions.push(format!("SUCCESSFUL PERSONALIZATION ({}): The model leverages the rich histories of Power users (Tier 0) to surface less mainstream, personalized items compared to Light users (Tier 2).", tag));
         }
 
+        assert_all_finite(&agg_res, &format!("_popularity_bias:{}", tag));
+
         Ok((agg_res, conclusions))
     }
 
@@ -3564,7 +3649,7 @@ mod post_training_analysis {
     pub fn _diversity_metrics(
         k: usize,                    // either num_candidates or top_k
         catalog_size: usize,
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         _user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...] for tier being movie_tiers 0, 1, 2
         user_ids: &[i32],            // shape: (n_users)
         _user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -3587,7 +3672,7 @@ mod post_training_analysis {
 
         let ids_df = df!("user_id" => user_ids)?.lazy();
         let aligned_tiers_df = ids_df
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .with_columns([col("user_tier").fill_null(lit(0i32))])
             .collect()?;
 
@@ -3654,8 +3739,9 @@ mod post_training_analysis {
         // =================================================================
         println!("Calculating Intra-list diversity...");
 
-        let (movie_embeddings, movie_id_offset_to_0): (Vec<f32>, usize) = harness.orchestrator._get_movies_embedding_catalog();
-        let embed_len = harness.tower_embed_len;
+        let movie_embeddings: &[f32] = &ctx.movie_catalog_embs;
+        let movie_id_offset_to_0 = ctx.movie_id_offset_to_0;
+        let embed_len = ctx.tower_embed_len;
         let n_catalog_embs = movie_embeddings.len() / embed_len;
 
         let intralist_diversity_scores: Vec<f64> = slates.par_iter().map(|slate| {
@@ -3859,13 +3945,22 @@ mod post_training_analysis {
             conclusions.push(format!("TIERED PERSONALIZATION ({}): Power users (Tier 0: {:.2}%) receive significantly more personalized (diverse) slates than Light users (Tier 2: {:.2}%), effectively leveraging their rich interaction histories.", tag, power_inter * 100.0, light_inter * 100.0));
         }
 
+        assert_join_preserved_rows(n_users, metrics_df.height(), "_diversity_metrics:metrics_df");
+        assert_unit_interval(global_interlist, "global_interlist", tag);
+        assert!(
+            global_intralist.is_finite() && (-1e-6..=2.0 + 1e-6).contains(&global_intralist),
+            "[Invariant Failed: _diversity_metrics/{}] global_intralist out of [0, 2]: {}",
+            tag, global_intralist
+        );
+        assert_all_finite(&agg_res, &format!("_diversity_metrics:{}", tag));
+
         Ok((agg_res, conclusions))
     }
 
     pub fn _embedding_hubness(
         k: usize,                    // either num_candidates or top_k
         _catalog_size: usize,
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         _user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...]
         user_ids: &[i32],            // shape: (n_users)
         user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -3905,8 +4000,9 @@ mod post_training_analysis {
         let mut conclusions: Vec<String> = Vec::new();
         let n_users = user_ids.len();
 
-        let (movie_embeddings, movie_id_offset_to_0) : (Vec<f32>, usize) = harness.orchestrator._get_movies_embedding_catalog();
-        let embed_len = harness.tower_embed_len;
+        let movie_embeddings: &[f32] = &ctx.movie_catalog_embs;
+        let movie_id_offset_to_0 = ctx.movie_id_offset_to_0;
+        let embed_len = ctx.tower_embed_len;
 
         // =================================================================
         // CALCULATE GLOBAL USER CENTROID
@@ -3933,7 +4029,7 @@ mod post_training_analysis {
             .group_by([col("movie_id")])
             .agg([len().alias("retrieval_count")]);
 
-        let mut full_item_df = harness.movie_tiers_df.clone()
+        let mut full_item_df = ctx.movie_tiers_df.clone()
             .select([col("movie_id").cast(DataType::Int32), col("movie_tier")])
             .left_join(item_pop_lf, col("movie_id"), col("movie_id"))
             .with_columns([col("retrieval_count").fill_null(lit(0u32))])
@@ -3995,7 +4091,7 @@ mod post_training_analysis {
                 col("retrieval_count").cast(DataType::Float64).mean().alias("avg_slate_nk"),
                 col("sim_to_user_centroid").mean().alias("avg_slate_sim_to_centroid")
             ])
-            .left_join(harness.user_tiers_df.clone(), col("user_id"), col("user_id"))
+            .left_join(ctx.user_tiers_df.clone(), col("user_id"), col("user_id"))
             .collect()?;
 
         // Export User-Level stats to Parquet
@@ -4042,6 +4138,9 @@ mod post_training_analysis {
         if power_exposure > light_exposure * 1.5 {
             conclusions.push(format!("TIERED HUB VULNERABILITY ({}): Power users (Tier 0 Avg N_k: {:.0}) are being aggressively funneled into hub items far more than Light users (Tier 2 Avg N_k: {:.0}). The dense history of Power users is pulling them into the center of the latent space.", tag, power_exposure, light_exposure));
         }
+
+        assert_join_preserved_rows(n_users, user_hub_df.height(), "_embedding_hubness:user_hub_df");
+        assert_all_finite(&agg_res, &format!("_embedding_hubness:{}", tag));
 
         Ok((agg_res, conclusions))
     }
@@ -4111,7 +4210,7 @@ mod post_training_analysis {
     fn _metrics(
         k: usize,                    // either num_candidates or top_k
         catalog_size: usize,
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         user_gt_counts: &LazyFrame,  // [user_id, total_positives, gt_pos_tier_0, ...]
         user_ids: &[i32],            // shape: (n_users)
         user_embeddings: &[f32],     // shape (n_users * embed_len)
@@ -4122,7 +4221,7 @@ mod post_training_analysis {
     ) -> PolarsResult<(HashMap<String, f64>, Vec<String>)> {
 
         _metrics0(k, catalog_size,
-            &harness.pos_test_df, &harness.movie_tiers_df, &harness.user_tiers_df,
+            &ctx.pos_test_df, &ctx.movie_tiers_df, &ctx.user_tiers_df,
             user_gt_counts,
             user_ids, user_embeddings, neighbors, parquet_output_dir, summary_output_dir, tag)
 
@@ -4421,6 +4520,23 @@ mod post_training_analysis {
         } else {
             conclusions.push(format!("BALANCED ITEM TIER RANKING: NDCG performance remains consistent across movie tiers (Head Tier 0: {:.2}%, Tail Tier 2: {:.2}%), indicating stable retrieval across popular and long-tail catalogs.", ndcg_head * 100.0, ndcg_tail * 100.0));
         }
+
+        assert!(
+            metrics_df.height() <= n_users,
+            "[Join Cardinality Invariant Failed: _metrics0/{}] metrics_df rows ({}) > n_users ({})",
+            tag, metrics_df.height(), n_users
+        );
+        for metric_key in [
+            format!("recall_at_{}_mean", k),
+            format!("precision_at_{}_mean", k),
+            format!("ndcg_at_{}_mean", k),
+            format!("mrr_at_{}_mean", k),
+        ] {
+            if let Some(&val) = agg_res.get(&metric_key) {
+                assert_unit_interval(val, &metric_key, tag);
+            }
+        }
+        assert_all_finite(&agg_res, &format!("_metrics0:{}", tag));
 
         Ok((agg_res, conclusions))
     }
@@ -5263,6 +5379,7 @@ mod post_training_analysis {
     // =========================================================================
     async fn calc_embedding_diagnostics(
         harness: &TestHarness,
+        eval_ctx: &EvalDataContext,
         stage1: &Stage1Output,
         ranker_metadata: &Arc<RankerModelMetadata>,
         parquet_output_dir: &str,
@@ -5295,9 +5412,9 @@ mod post_training_analysis {
 
         // Always build Stage-1 TwoTower deduplicated DataFrames (0 extra RPCs) and compute
         // Wang & Isola Uniformity, Positive-Pair Alignment, and Intrinsic k-NN Hubness.
-        let (movie_catalog_embs, min_movie_id) =
-            harness.orchestrator._get_movies_embedding_catalog();
-        let tower_embed_len = harness.tower_embed_len;
+        let movie_catalog_embs: &[f32] = &eval_ctx.movie_catalog_embs;
+        let min_movie_id = eval_ctx.movie_id_offset_to_0;
+        let tower_embed_len = eval_ctx.tower_embed_len;
         let n_catalog_movies = movie_catalog_embs.len() / tower_embed_len;
         let catalog_movie_ids: Vec<i32> = (0..n_catalog_movies)
             .map(|idx| (idx + min_movie_id) as i32)
@@ -5315,7 +5432,7 @@ mod post_training_analysis {
 
         let (twotower_movie_df, twotower_movie_fid) = deduplicate_and_eval_spherical_reprs(
             &catalog_movie_ids,
-            &movie_catalog_embs,
+            movie_catalog_embs,
             tower_embed_len,
             &movie_tier_map,
             "movie_id",
@@ -5324,7 +5441,7 @@ mod post_training_analysis {
             .map_err(|e| format!("TwoTower movie dedup failed: {e}"))?;
 
         let twotower_geo = calc_hypersphere_geometry_and_alignment(
-            harness,
+            eval_ctx,
             &twotower_user_df,
             &twotower_movie_df,
             parquet_output_dir,
@@ -5456,7 +5573,7 @@ mod post_training_analysis {
             .map_err(|e| format!("Error creating GATv2 UMAP/t-SNE plots: {e}"))?;
 
         let gatv2_geo = calc_hypersphere_geometry_and_alignment(
-            harness,
+            eval_ctx,
             &user_repr_df,
             &movie_repr_df,
             parquet_output_dir,
@@ -6085,7 +6202,7 @@ mod post_training_analysis {
     /// on deduplicated unit-normalized `user_repr_df` & `movie_repr_df`, exporting
     /// `user_embedding_hubness_{tag}.parquet` and `movie_embedding_hubness_{tag}.parquet`.
     fn calc_hypersphere_geometry_and_alignment(
-        harness: &TestHarness,
+        ctx: &EvalDataContext,
         user_repr_df: &DataFrame,
         movie_repr_df: &DataFrame,
         parquet_output_dir: &str,
@@ -6189,7 +6306,7 @@ mod post_training_analysis {
             movie_idx_map.insert(mid, idx);
         }
 
-        let pos_df = harness
+        let pos_df = ctx
             .pos_test_df
             .clone()
             .select([
@@ -6386,6 +6503,14 @@ mod post_training_analysis {
                 tag, avg_alignment, a0, a1, a2
             ));
         }
+
+        assert!(
+            alignment_global.is_finite() && (-1e-9..=4.0 + 1e-9).contains(&alignment_global),
+            "[Invariant Failed: calc_hypersphere_geometry_and_alignment/{}] alignment_global out of [0, 4]: {}",
+            tag, alignment_global
+        );
+        assert_unit_interval(item_antihub_pct, "item_antihub_pct", tag);
+        assert_all_finite(&metrics, &format!("calc_hypersphere_geometry_and_alignment:{}", tag));
 
         Ok(serde_json::json!({
             "metrics": metrics,
@@ -7236,6 +7361,711 @@ mod post_training_analysis {
         }
 
         user_coords
+    }
+
+
+    // =========================================================================
+    // FAST SYNTHETIC UNIT TESTS (ZERO TFS / TRITON / MOVIELENS DEPENDENCIES)
+    // Run with: `cargo test --test post_training_analysis unit_tests`
+    // =========================================================================
+    mod unit_tests {
+        use super::*;
+
+        fn make_temp_dirs(test_name: &str) -> (PathBuf, PathBuf, PathBuf) {
+            let root = std::env::temp_dir().join(format!(
+                "pta_unit_test_{}_{}",
+                test_name,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&root);
+            let summary = root.join("summary");
+            let parquet = root.join("parquet");
+            fs::create_dir_all(&summary).expect("create temp summary dir");
+            fs::create_dir_all(&parquet).expect("create temp parquet dir");
+            (root, summary, parquet)
+        }
+
+        fn build_user_gt_counts(pos_test_df: &LazyFrame, movie_tiers_df: &LazyFrame) -> LazyFrame {
+            pos_test_df
+                .clone()
+                .left_join(movie_tiers_df.clone(), col("movie_id"), col("movie_id"))
+                .group_by([col("user_id")])
+                .agg([
+                    len().alias("total_positives"),
+                    col("movie_tier").eq(lit(0i32)).sum().alias("gt_pos_tier_0"),
+                    col("movie_tier").eq(lit(1i32)).sum().alias("gt_pos_tier_1"),
+                    col("movie_tier").eq(lit(2i32)).sum().alias("gt_pos_tier_2"),
+                ])
+        }
+
+        fn build_base_synthetic_ctx() -> EvalDataContext {
+            // 6 movies with IDs 101..=106 (offset = 101), 2 per tier
+            let movie_tiers_df = df!(
+                "movie_id" => &[101i32, 102, 103, 104, 105, 106],
+                "movie_tier" => &[0i32, 0, 1, 1, 2, 2],
+            )
+            .unwrap()
+            .lazy();
+
+            // 6 users with IDs 1..=6, 2 per tier
+            let user_tiers_df = df!(
+                "user_id" => &[1i32, 2, 3, 4, 5, 6],
+                "user_tier" => &[0i32, 0, 1, 1, 2, 2],
+            )
+            .unwrap()
+            .lazy();
+
+            // Train positives: movie 101 appears 7 times (log2(8)=3.0), 102 appears 3 times (log2(4)=2.0),
+            // 103 appears 1 time (log2(2)=1.0), 104..106 appear 0 times (log2(1)=0.0)
+            let pos_train_df = df!(
+                "user_id" => &[1i32, 2, 3, 4, 5, 6, 1, 1, 2, 3, 4],
+                "movie_id" => &[101i32, 101, 101, 101, 101, 101, 101, 102, 102, 102, 103],
+                "rating" => &[5i32; 11],
+                "timestamp" => &[100i64; 11],
+            )
+            .unwrap()
+            .lazy();
+
+            // Full train adds disliked ratings on 104, 105, 106
+            let full_train_df = df!(
+                "user_id" => &[1i32, 2, 3, 4, 5, 6, 1, 1, 2, 3, 4, 5, 6, 2],
+                "movie_id" => &[101i32, 101, 101, 101, 101, 101, 101, 102, 102, 102, 103, 104, 105, 106],
+                "rating" => &[5i32, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1, 1, 1],
+                "timestamp" => &[100i64; 14],
+            )
+            .unwrap()
+            .lazy();
+
+            let pos_test_df = df!(
+                "user_id" => &[1i32, 1, 2, 3, 4, 5, 6],
+                "movie_id" => &[101i32, 105, 103, 102, 104, 105, 106],
+                "rating" => &[5i32; 7],
+                "timestamp" => &[200i64; 7],
+            )
+            .unwrap()
+            .lazy();
+
+            // 6 unit vectors in R^4 for movies 101..=106
+            let s = std::f32::consts::FRAC_1_SQRT_2;
+            let movie_catalog_embs = vec![
+                1.0, 0.0, 0.0, 0.0, // 101
+                0.0, 1.0, 0.0, 0.0, // 102
+                0.0, 0.0, 1.0, 0.0, // 103
+                0.0, 0.0, 0.0, 1.0, // 104
+                s, s, 0.0, 0.0,     // 105
+                0.0, 0.0, s, s,     // 106
+            ];
+
+            EvalDataContext {
+                train_history_df: full_train_df.clone(),
+                pos_train_df: pos_train_df.clone(),
+                full_train_df: full_train_df.clone(),
+                pos_val_df: pos_train_df.clone(),
+                full_val_df: full_train_df.clone(),
+                pos_test_df: pos_test_df.clone(),
+                full_test_df: pos_test_df,
+                has_full_test_split: false,
+                movie_tiers_df,
+                user_tiers_df,
+                movie_catalog_embs,
+                movie_id_offset_to_0: 101,
+                tower_embed_len: 4,
+            }
+        }
+
+        #[test]
+        fn test_data_shifts_exact_emds_and_taxonomy() {
+            // 1. Exact 1D EMD sanity checks
+            assert!((calc_earth_mover_distance_3([0.5, 0.3, 0.2], [0.5, 0.3, 0.2]) - 0.0).abs() < 1e-12);
+            assert!((calc_earth_mover_distance_3([1.0, 0.0, 0.0], [0.0, 0.0, 1.0]) - 1.0).abs() < 1e-12);
+            assert!((calc_earth_mover_distance_3([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]) - 0.5).abs() < 1e-12);
+
+            let (root, summary, _) = make_temp_dirs("data_shifts");
+
+            // 2. Identical train/val/test splits -> 0.0 split EMDs
+            let mut ctx = build_base_synthetic_ctx();
+            ctx.pos_test_df = ctx.pos_train_df.clone();
+            ctx.full_test_df = ctx.full_train_df.clone();
+            ctx.has_full_test_split = true;
+
+            let res_zero = calc_data_shifts(&ctx, summary.to_str().unwrap()).unwrap();
+            assert!(res_zero["movie_tier_emd_train_to_test"].as_f64().unwrap().abs() < 1e-12);
+            assert!(res_zero["user_tier_emd_train_to_test"].as_f64().unwrap().abs() < 1e-12);
+            assert!(res_zero["P_X_emd_train_to_test"].as_f64().unwrap().abs() < 1e-12);
+            assert!(res_zero["P_Y|X_emd_train_to_test"].as_f64().unwrap().abs() < 1e-12);
+
+            // 3. Pure Covariate Shift: P(Y=1|X) stays identical (50% hit rate in every tier),
+            //    while P(X) moves from Tier 0 (train/val) to Tier 2 (test) -> P_X_emd == 1.0
+            let train_pos = df!(
+                "user_id" => &[1i32, 2, 3, 4],
+                "movie_id" => &[101i32, 101, 103, 105],
+                "rating" => &[5i32; 4],
+                "timestamp" => &[10i64; 4],
+            )
+            .unwrap()
+            .lazy();
+            let train_full = df!(
+                "user_id" => &[1i32, 2, 3, 4, 1, 2, 3, 4],
+                "movie_id" => &[101i32, 101, 103, 105, 101, 101, 103, 105],
+                "rating" => &[5i32, 5, 5, 5, 1, 1, 1, 1],
+                "timestamp" => &[10i64; 8],
+            )
+            .unwrap()
+            .lazy();
+            // Test keeps exact 50% hit rate per tier, but shifts exposure mass heavily to Tier 2
+            let test_pos = df!(
+                "user_id" => &[1i32, 2, 3, 4],
+                "movie_id" => &[101i32, 103, 105, 106],
+                "rating" => &[5i32; 4],
+                "timestamp" => &[20i64; 4],
+            )
+            .unwrap()
+            .lazy();
+            let test_full = df!(
+                "user_id" => &[1i32, 2, 3, 4, 1, 2, 3, 4],
+                "movie_id" => &[101i32, 103, 105, 106, 101, 103, 105, 106],
+                "rating" => &[5i32, 5, 5, 5, 1, 1, 1, 1],
+                "timestamp" => &[20i64; 8],
+            )
+            .unwrap()
+            .lazy();
+
+            ctx.pos_train_df = train_pos.clone();
+            ctx.full_train_df = train_full.clone();
+            ctx.pos_val_df = train_pos;
+            ctx.full_val_df = train_full;
+            ctx.pos_test_df = test_pos;
+            ctx.full_test_df = test_full;
+
+            let res_cov = calc_data_shifts(&ctx, summary.to_str().unwrap()).unwrap();
+            assert!(res_cov["P_X_emd_train_to_test"].as_f64().unwrap() > 0.20);
+            assert!(res_cov["P_Y|X_emd_train_to_test"].as_f64().unwrap() < 1e-12);
+            let concl_joined = res_cov["automated_conclusions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                concl_joined.contains("Covariate shift"),
+                "Expected Covariate shift diagnosis, got: {}",
+                concl_joined
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_metrics0_exact_values_and_metamorphic_invariants() {
+            let (root, summary, parquet) = make_temp_dirs("metrics0");
+            let ctx = build_base_synthetic_ctx();
+
+            // 2 users, k=4:
+            //   User 1 has 2 positives: 101 (tier 0) and 105 (tier 2)
+            //   User 2 has 1 positive : 103 (tier 1)
+            let pos_df = df!(
+                "user_id" => &[1i32, 1, 2],
+                "movie_id" => &[101i32, 105, 103],
+                "rating" => &[5i32, 5, 5],
+                "timestamp" => &[200i64, 200, 200],
+            )
+            .unwrap()
+            .lazy();
+            let gt_counts = build_user_gt_counts(&pos_df, &ctx.movie_tiers_df);
+
+            let user_ids = [1i32, 2];
+            // User 1 slate: [101 (hit@1), 102, 105 (hit@3), 104]
+            //   recall = 2/2 = 1.0, prec = 2/4 = 0.5, rr = 1/1 = 1.0
+            //   dcg = 1/log2(2) + 1/log2(4) = 1.0 + 0.5 = 1.5
+            //   idcg(2) = 1/log2(2) + 1/log2(3) = 1.0 + 1/log2(3)
+            // User 2 slate: [102, 103 (hit@2), 104, 106]
+            //   recall = 1/1 = 1.0, prec = 1/4 = 0.25, rr = 1/2 = 0.5
+            //   dcg = 1/log2(3), idcg(1) = 1.0 -> ndcg = 1/log2(3)
+            let neighbors = [101i32, 102, 105, 104, 102, 103, 104, 106];
+
+            let (m1, _) = _metrics0(
+                4,
+                6,
+                &pos_df,
+                &ctx.movie_tiers_df,
+                &ctx.user_tiers_df,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "exact_check",
+            )
+            .unwrap();
+
+            let expected_u1_ndcg = (1.0 + 0.5) / (1.0 + 1.0 / 3.0_f64.log2());
+            let expected_u2_ndcg = 1.0 / 3.0_f64.log2();
+            let expected_ndcg = 0.5 * (expected_u1_ndcg + expected_u2_ndcg);
+            let expected_mrr = 0.5 * (1.0 + 0.5);
+
+            assert!((m1["recall_at_4_mean"] - 1.0).abs() < 1e-9);
+            assert!((m1["precision_at_4_mean"] - 0.375).abs() < 1e-9);
+            assert!((m1["mrr_at_4_mean"] - expected_mrr).abs() < 1e-9);
+            assert!((m1["ndcg_at_4_mean"] - expected_ndcg).abs() < 1e-9);
+
+            // Row-order invariance: reverse pos_test_df rows -> identical MRR & NDCG
+            let pos_reversed = df!(
+                "user_id" => &[2i32, 1, 1],
+                "movie_id" => &[103i32, 105, 101],
+                "rating" => &[5i32, 5, 5],
+                "timestamp" => &[200i64, 200, 200],
+            )
+            .unwrap()
+            .lazy();
+            let gt_counts_rev = build_user_gt_counts(&pos_reversed, &ctx.movie_tiers_df);
+            let (m_rev, _) = _metrics0(
+                4,
+                6,
+                &pos_reversed,
+                &ctx.movie_tiers_df,
+                &ctx.user_tiers_df,
+                &gt_counts_rev,
+                &user_ids,
+                &[],
+                &neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "rev_check",
+            )
+            .unwrap();
+            assert!((m1["mrr_at_4_mean"] - m_rev["mrr_at_4_mean"]).abs() < 1e-12);
+            assert!((m1["ndcg_at_4_mean"] - m_rev["ndcg_at_4_mean"]).abs() < 1e-12);
+
+            // Metamorphic ranking test: promote User 2's hit from rank 2 -> rank 1
+            let neighbors_promoted = [101i32, 102, 105, 104, 103, 102, 104, 106];
+            let (m_prom, _) = _metrics0(
+                4,
+                6,
+                &pos_df,
+                &ctx.movie_tiers_df,
+                &ctx.user_tiers_df,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &neighbors_promoted,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "promoted_check",
+            )
+            .unwrap();
+            assert!((m_prom["recall_at_4_mean"] - m1["recall_at_4_mean"]).abs() < 1e-12);
+            assert!(m_prom["ndcg_at_4_mean"] > m1["ndcg_at_4_mean"]);
+            assert!(m_prom["mrr_at_4_mean"] > m1["mrr_at_4_mean"]);
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_coverage_gini_entropy_lorenz_extremes_and_scale_invariance() {
+            let (root, summary, parquet) = make_temp_dirs("coverage_gini");
+            let ctx = build_base_synthetic_ctx();
+            let gt_counts = build_user_gt_counts(&ctx.pos_test_df, &ctx.movie_tiers_df);
+            let user_ids = [1i32, 2, 3, 4, 5, 6];
+
+            // Case A: Extreme collapse — movie 101 receives 100% of recommendations
+            let collapsed_neighbors = [101i32, 101, 101, 101, 101, 101];
+            let (m_col, _) = _coverage_and_gini(
+                1,
+                6,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &collapsed_neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "collapsed",
+            )
+            .unwrap();
+            assert!((m_col["gini_at_1_full_collapsed"] - 1.0).abs() < 1e-9);
+            assert!(m_col["uniformity_entropy_at_1_full_collapsed"].abs() < 1e-9);
+            assert!((m_col["effective_catalog_size_at_1_full_collapsed"] - 1.0).abs() < 1e-9);
+            assert!((m_col["coverage_at_1_full_collapsed"] - (1.0 / 6.0)).abs() < 1e-9);
+            assert!(summary.join("lorenz_curve_top_1_collapsed.json").is_file());
+            assert!(parquet.join("item_frequencies_top_1_collapsed.parquet").is_file());
+
+            // Case B: Perfect uniformity — all 6 movies receive exactly 1 recommendation
+            let uniform_neighbors = [101i32, 102, 103, 104, 105, 106];
+            let (m_uni, _) = _coverage_and_gini(
+                1,
+                6,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &uniform_neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "uniform",
+            )
+            .unwrap();
+            assert!(m_uni["gini_at_1_full_uniform"].abs() < 1e-9);
+            assert!((m_uni["uniformity_entropy_at_1_full_uniform"] - 1.0).abs() < 1e-9);
+            assert!((m_uni["effective_catalog_size_at_1_full_uniform"] - 6.0).abs() < 1e-9);
+            assert!((m_uni["coverage_at_1_full_uniform"] - 1.0).abs() < 1e-9);
+
+            // Case C: Scale invariance — 3x frequency scaling preserves Gini, Entropy & Effective Catalog Size
+            let skew_1x = [101i32, 101, 101, 102, 102, 103];
+            let (m_1x, _) = _coverage_and_gini(
+                1,
+                6,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &skew_1x,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "skew1x",
+            )
+            .unwrap();
+            let skew_3x = [
+                101i32, 101, 101, 101, 101, 101, 101, 101, 101, 102, 102, 102, 102, 102, 102, 103,
+                103, 103,
+            ];
+            let (m_3x, _) = _coverage_and_gini(
+                3,
+                6,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &skew_3x,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "skew3x",
+            )
+            .unwrap();
+            assert!((m_1x["gini_at_1_full_skew1x"] - m_3x["gini_at_3_full_skew3x"]).abs() < 1e-9);
+            assert!(
+                (m_1x["uniformity_entropy_at_1_full_skew1x"]
+                    - m_3x["uniformity_entropy_at_3_full_skew3x"])
+                .abs()
+                    < 1e-9
+            );
+            assert!(
+                (m_1x["effective_catalog_size_at_1_full_skew1x"]
+                    - m_3x["effective_catalog_size_at_3_full_skew3x"])
+                .abs()
+                    < 1e-9
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_popularity_bias_log_amplification_and_parquet_contract() {
+            let (root, summary, parquet) = make_temp_dirs("pop_bias");
+            let ctx = build_base_synthetic_ctx();
+            let gt_counts = build_user_gt_counts(&ctx.pos_test_df, &ctx.movie_tiers_df);
+
+            // Recall from build_base_synthetic_ctx:
+            //   log2(1 + count): 101 -> 3.0, 102 -> 2.0, 103 -> 1.0, 104/105/106 -> 0.0
+            //   User 1 test positives: [101, 105] -> gt_log_pop = (3.0 + 0.0) / 2 = 1.5
+            //   User 2 test positives: [103]      -> gt_log_pop = 1.0
+            // Recommend [101, 102] (mean log_pop = 2.5) to both users -> amplification > 1.15x
+            let user_ids = [1i32, 2];
+            let neighbors = [101i32, 102, 101, 102];
+
+            let (m, concl) = _popularity_bias(
+                2,
+                6,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "pop_amp",
+            )
+            .unwrap();
+
+            assert!((m["mean_retrieved_log_pop_k_2_pop_amp"] - 2.5).abs() < 1e-9);
+            assert!((m["mean_ground_truth_log_pop_pop_amp"] - 1.25).abs() < 1e-9);
+            assert!((m["delta_log_pop_mean_k_2_pop_amp"] - 1.25).abs() < 1e-9);
+            assert!((m["log_pop_amplification_ratio_k_2_pop_amp"] - 2.0).abs() < 1e-9);
+            assert!(concl.iter().any(|c| c.contains("[HIGH POPULARITY BIAS]")));
+
+            // Verify Parquet contract expected by `compare_post_training_analysis.rs`
+            let pq_path = parquet.join("popularity_bias_k_2_pop_amp.parquet");
+            let df = ParquetReader::new(File::open(&pq_path).unwrap()).finish().unwrap();
+            for required_col in [
+                "user_id",
+                "user_tier",
+                "rec_mean_pop",
+                "pop_bias_delta",
+                "retrieved_log_pop",
+                "ground_truth_log_pop",
+                "delta_log_pop",
+            ] {
+                assert!(
+                    df.schema().contains(required_col),
+                    "Missing expected column '{}' in popularity_bias parquet",
+                    required_col
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_diversity_metrics_random_baselines_and_determinism() {
+            let (root, summary, parquet) = make_temp_dirs("diversity");
+            let ctx = build_base_synthetic_ctx();
+            let gt_counts = build_user_gt_counts(&ctx.pos_test_df, &ctx.movie_tiers_df);
+
+            // 2 users with disjoint slates of orthogonal movie vectors:
+            //   User 1 -> [101, 102] (cos=0 -> dist=1.0)
+            //   User 2 -> [103, 104] (cos=0 -> dist=1.0)
+            // Disjoint slates -> Jaccard = 0.0 -> interlist_diversity = 1.0
+            let user_ids = [1i32, 2];
+            let neighbors = [101i32, 102, 103, 104];
+            let catalog_size = 6usize;
+
+            let (m1, _) = _diversity_metrics(
+                2,
+                catalog_size,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "div_run1",
+            )
+            .unwrap();
+            let (m2, _) = _diversity_metrics(
+                2,
+                catalog_size,
+                &ctx,
+                &gt_counts,
+                &user_ids,
+                &[],
+                &neighbors,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+                "div_run2",
+            )
+            .unwrap();
+
+            let expected_rand_j = 2.0 / ((2 * catalog_size - 2) as f64); // 2 / 10 = 0.2
+            assert!((m1["interlist_diversity_mean_k_2_div_run1"] - 1.0).abs() < 1e-9);
+            assert!((m1["intralist_diversity_mean_k_2_div_run1"] - 1.0).abs() < 1e-9);
+            assert!((m1["expected_random_jaccard_k_2_div_run1"] - expected_rand_j).abs() < 1e-12);
+            assert!(m1["mean_jaccard_similarity_k_2_div_run1"].abs() < 1e-9);
+            // Monte Carlo random ILD baseline must be bit-identical across runs
+            assert_eq!(
+                m1["ild_random_baseline_k_2_div_run1"],
+                m2["ild_random_baseline_k_2_div_run2"]
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_hypersphere_geometry_cross_modality_and_spherical_fidelity() {
+            let (root, _, parquet) = make_temp_dirs("hypersphere");
+            let mut ctx = build_base_synthetic_ctx();
+
+            // 3 users with known unit embeddings matching/orthogonal/antipodal to movies 101..103:
+            //   u1 = [1,0,0,0], m101 = [1,0,0,0] -> align dist^2 = 0.0
+            //   u2 = [1,0,0,0], m102 = [0,1,0,0] -> align dist^2 = 2.0
+            //   u3 = [-1,0,0,0], m101 = [1,0,0,0] -> align dist^2 = 4.0
+            // Mean positive alignment = (0 + 2 + 4) / 3 = 2.0
+            ctx.pos_test_df = df!(
+                "user_id" => &[1i32, 2, 3],
+                "movie_id" => &[101i32, 102, 101],
+                "rating" => &[5i32, 5, 5],
+                "timestamp" => &[200i64, 200, 200],
+            )
+            .unwrap()
+            .lazy();
+
+            let mut user_tier_map = FxHashMap::default();
+            user_tier_map.insert(1, 0);
+            user_tier_map.insert(2, 1);
+            user_tier_map.insert(3, 2);
+
+            let mut movie_tier_map = FxHashMap::default();
+            for (mid, t) in [(101, 0), (102, 0), (103, 1), (104, 1), (105, 2), (106, 2)] {
+                movie_tier_map.insert(mid, t);
+            }
+
+            // Include repeated occurrence for user 1 (identical vectors) -> R_bar == 1.0
+            let raw_u_ids = [1i32, 1, 2, 3];
+            let raw_u_embs = [
+                1.0f32, 0.0, 0.0, 0.0, // u1 copy 1
+                1.0, 0.0, 0.0, 0.0,    // u1 copy 2
+                1.0, 0.0, 0.0, 0.0,    // u2
+                -1.0, 0.0, 0.0, 0.0,   // u3
+            ];
+            let (u_df, u_fid) = deduplicate_and_eval_spherical_reprs(
+                &raw_u_ids,
+                &raw_u_embs,
+                4,
+                &user_tier_map,
+                "user_id",
+                "user_tier",
+            )
+            .unwrap();
+            assert_eq!(u_fid.n_unique_entities, 3);
+            assert_eq!(u_fid.n_multi_occurrence_entities, 1);
+            assert!((u_fid.mean_resultant_length_avg - 1.0).abs() < 1e-9);
+
+            let raw_m_ids = [101i32, 102, 103, 104, 105, 106];
+            let (m_df, _) = deduplicate_and_eval_spherical_reprs(
+                &raw_m_ids,
+                &ctx.movie_catalog_embs,
+                4,
+                &movie_tier_map,
+                "movie_id",
+                "movie_tier",
+            )
+            .unwrap();
+
+            // Cross-modality geometry check
+            let (x_u, _) = extract_unit_embeddings_and_tiers(&u_df, "embedding", "user_tier").unwrap();
+            let (x_m, _) = extract_unit_embeddings_and_tiers(&m_df, "embedding", "movie_tier").unwrap();
+            let cg = compute_cross_modality_geometry(&x_u, &x_m);
+            assert_eq!(cg.n_users, 3);
+            assert_eq!(cg.n_movies, 6);
+            assert!(cg.modality_gap_l2.is_finite() && cg.modality_gap_l2 >= 0.0);
+            // u1 & u2 have top1 sim = 1.0 (with m101); u3=[-1,0,0,0] has top1 sim = 0.0 (with m102/103/104/106)
+            assert!((cg.user_top1_movie_sim - (2.0 / 3.0)).abs() < 1e-6);
+
+            let geo = calc_hypersphere_geometry_and_alignment(
+                &ctx,
+                &u_df,
+                &m_df,
+                parquet.to_str().unwrap(),
+                "unit_geo",
+            )
+            .unwrap();
+            let align_global = geo["metrics"]["alignment_global"].as_f64().unwrap();
+            assert!((align_global - 2.0).abs() < 1e-6);
+
+            // Verify exported Parquets match `compare_post_training_analysis.rs` contract
+            let u_pq = ParquetReader::new(
+                File::open(parquet.join("user_embedding_hubness_unit_geo.parquet")).unwrap(),
+            )
+            .finish()
+            .unwrap();
+            assert!(u_pq.schema().contains("user_uniformity_potential"));
+            assert!(u_pq.schema().contains("user_pos_alignment"));
+
+            let m_pq = ParquetReader::new(
+                File::open(parquet.join("movie_embedding_hubness_unit_geo.parquet")).unwrap(),
+            )
+            .finish()
+            .unwrap();
+            assert!(m_pq.schema().contains("movie_uniformity_potential"));
+            assert!(m_pq.schema().contains("movie_knn_hubness_k20"));
+            assert!(m_pq.schema().contains("movie_pos_alignment"));
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn test_reranker_diagnostics_rank_agreement_and_contextual_hubness() {
+            let (root, summary, parquet) = make_temp_dirs("s2_s3_diag");
+            let mut ctx = build_base_synthetic_ctx();
+            ctx.pos_test_df = df!(
+                "user_id" => &[1i32, 2, 3],
+                "movie_id" => &[101i32, 102, 103],
+                "rating" => &[5i32, 5, 5],
+                "timestamp" => &[200i64, 200, 200],
+            )
+            .unwrap()
+            .lazy();
+            let gt_counts = build_user_gt_counts(&ctx.pos_test_df, &ctx.movie_tiers_df);
+
+            // User 1 (reranked): Stage-2 has hit at rank 2 [104, 101]; Stage-3 promotes hit to rank 1 [101, 104] -> WIN
+            // User 2 (reranked): Both have hit at rank 1 [102, 104] -> TIE
+            // User 3 (cold-start fallback, indicator=0): Both identical [103, 104]
+            let s3 = Stage3Output {
+                selected_indices: vec![0, 1, 2],
+                user_ids: vec![1, 2, 3],
+                timestamps: vec![200, 200, 200],
+                user_embeddings: vec![0.0; 12],
+                ann_rr_k_ids: vec![104, 101, 102, 104, 103, 104],
+                ranker_rr_k_ids: vec![104, 101, 102, 104, 103, 104],
+                reranker_movie_ids: vec![101, 104, 102, 104, 103, 104],
+                reranker_scores: vec![0.9, 0.1, 0.9, 0.1, 0.9, 0.1],
+                reranked_indicators: vec![1, 1, 0],
+                reranker_top_k: 2,
+                quantize_mode: "fp32".to_string(),
+                elapsed_secs: 0.3,
+            };
+
+            let rr_diag = calc_reranker_diagnostics(
+                &ctx,
+                &s3,
+                &gt_counts,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!((rr_diag["metrics"]["n_users_reranked"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+            assert!((rr_diag["metrics"]["n_users_cold_start_fallback"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+            assert!((rr_diag["metrics"]["reranked_only_win_rate_vs_s2"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+            assert!(rr_diag["metrics"]["reranked_only_ndcg_delta_at_2"].as_f64().unwrap() > 0.0);
+
+            // Rank agreement: reversed 3-item slate has overlap == 1.0, Spearman rho == -1.0
+            let ra = rank_agreement_and_churn(
+                3,
+                &[1i32],
+                &[101, 102, 103],
+                &[103, 102, 101],
+                "_unit",
+                "StageA",
+                "StageB",
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!((ra["metrics"]["mean_overlap_at_3"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+            assert!((ra["metrics"]["mean_spearman_rho_at_3"].as_f64().unwrap() - (-1.0)).abs() < 1e-9);
+
+            // Contextual hubness: identical user & candidate reprs -> mean_sim == 1.0 (SEVERE OVERSMOOTHING)
+            let s2 = Stage2Output {
+                movie_ids: vec![101, 102, 101, 102],
+                scores: vec![0.9, 0.8, 0.9, 0.8],
+                user_reprs: vec![1.0, 0.0, 1.0, 0.0],
+                cand_reprs: vec![1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+                ranker_top_k: 2,
+                out_features: 2,
+            };
+            let ctx_h = contextual_hubness(
+                &ctx,
+                &[1, 2],
+                &s2,
+                parquet.to_str().unwrap(),
+                summary.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+            assert!(
+                (ctx_h["metrics"]["ctx_hubness_mean_sim_ranker_contextual_k_2"]
+                    .as_f64()
+                    .unwrap()
+                    - 1.0)
+                    .abs()
+                    < 1e-6
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
 }
