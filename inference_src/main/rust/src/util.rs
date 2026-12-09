@@ -488,6 +488,23 @@ fn test_get_pos_and_top_k_neg_desc_diagnostic() {
     assert_eq!(pos_only_reprs, vec![100.0, -100.0, 200.0, -200.0]);
 }
 
+fn parse_version_tuple(path: &Path) -> Option<Vec<u64>> {
+    let stem = path.file_stem()?.to_str()?;
+    let ver_str = stem.rsplit_once("-v")?.1;
+    let nums: Result<Vec<u64>, _> = ver_str.split('.').map(str::parse).collect();
+    nums.ok()
+}
+
+fn pick_latest_file(mut matches: Vec<PathBuf>) -> Option<PathBuf> {
+    matches.sort_by(|a, b| {
+        match (parse_version_tuple(a), parse_version_tuple(b)) {
+            (Some(va), Some(vb)) => va.cmp(&vb),
+            _ => a.file_name().cmp(&b.file_name()),
+        }
+    });
+    matches.pop()
+}
+
 pub fn resolve_unique_file(
     dir_path: &Path,
     pattern: &str,
@@ -502,7 +519,7 @@ pub fn resolve_unique_file(
         None => (pattern, None),
     };
 
-    let mut matched: Option<PathBuf> = None;
+    let mut matches: Vec<PathBuf> = Vec::new();
 
     for entry in fs::read_dir(dir_path)? {
         let entry = entry?;
@@ -528,20 +545,10 @@ pub fn resolve_unique_file(
             continue;
         }
 
-        if let Some(prev) = matched {
-            return Err(format!(
-                "Expected 1 file matching '{}' in '{}', found multiple ('{}', '{}')",
-                pattern,
-                dir_path.display(),
-                prev.display(),
-                path.display()
-            )
-                .into());
-        }
-        matched = Some(path);
+        matches.push(path);
     }
 
-    matched.ok_or_else(|| {
+    pick_latest_file(matches).ok_or_else(|| {
         format!(
             "No file matching '{}' found in '{}'",
             pattern,
