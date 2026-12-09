@@ -1,6 +1,6 @@
 # ranker
 
-project to create a ranker model for the mid-tier
+project to create a ranker model for the Stage 2
 in a 3 part recommendation system.  Part 1 is
 the Two-tower bi-encoder + Scann or USearch for retrieval.
 part 2 is the ranker (list-wise cross-encoder) in this project.
@@ -39,6 +39,9 @@ Then when have those data in this project,
 
 see "Running the code" below.
 
+The Jetbrains RustRover IDE is a great IDE to use with this
+project not only for Rust used in inference_src branch, but
+for Python (as a plugin) used in the other branches.
 
 --------------------------------------------------
 some details about the model
