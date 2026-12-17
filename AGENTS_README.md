@@ -2,6 +2,17 @@
 
 Google Antigravity workspace configuration for clean-room generation, testing, and auditing of `inference_src/test/rust/test/post_training_analysis_by_agent.rs` (and extensible to future agents across the `ranker` repository).
 
+Overview of antigravity project files:
+    AGENTS.md:  
+        universal repo-wide invariants shared by every agent (architecture, determinism, DbC, testing bar)
+    .agents/agents/*/agent.md
+        auto-discoverdd by antigravity for each session
+    .agents/agents/<role>/agent.md
+        specialized agent roles.  This is where future agetn tasks are defined too.
+    .agents/rules/ and .agents/skills/
+        are usable by all agents who import them via //-prefixed repo-root paths
+
+
 ## Directory Hierarchy
 
 ```text
@@ -53,6 +64,6 @@ Google Antigravity workspace configuration for clean-room generation, testing, a
 3. Switch to the specialized builder agent via `/agents` -> **`pta-builder`**.
 4. Submit the blueprint:
    ```text
-   Read and execute @MAIN_PROMPT.md in full, running rust-eval-verification after each slice.
+   Read and execute Read and execute @antigravity_prompts/post_training_analysis.md in full, running rust-eval-verification after each slice.
    ```
 5. To toggle off clean-room exclusions when you are no longer running the blind experiment, set `"enabled": false` in `.agents/clean_room_policy.json`.
