@@ -360,3 +360,10 @@ http-client.private.env.json
 
 .agents/*.local.json
 
+
+#model files... too big to commit.  and misc files
+inference_src/test/rust/test/reranker_model_metadata_test.rs
+notes.txt
+src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/2/
+src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/3/
+src/test/resources/model_repositories/triton_models/qwen-reranker/
