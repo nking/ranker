@@ -1,0 +1,58 @@
+# Antigravity Multi-Agent Infrastructure (`post_training_analysis` & Ranker Evaluation)
+
+Google Antigravity workspace configuration for clean-room generation, testing, and auditing of `inference_src/test/rust/test/post_training_analysis_by_agent.rs` (and extensible to future agents across the `ranker` repository).
+
+## Directory Hierarchy
+
+```text
+├── .gitignore                                         # Excludes Cargo target/, outputs, IDE files
+├── .geminiignore                                      # Indexing noise reduction (not a security boundary)
+├── AGENTS.md                                          # Lean repo-wide engineering constitution
+├── MAIN_PROMPT.md                                     # Spec-Driven Development blueprint for PTA build
+├── reference/
+│   └── retrieval_post_training_analysis.py            # Authoritative Stage-1 Python parity reference
+├── .agents/
+│   ├── hooks.json                                     # Portable PreToolUse + SessionStart guardrails
+│   ├── clean_room_policy.json                         # Repo-relative read/shell deny policy
+│   ├── scripts/
+│   │   ├── clean_room_guard.py                        # Fail-closed PreToolUse hook (file + shell guards)
+│   │   └── clean_stale_pta_artifacts.sh               # Purges stale target/*/deps/post_training_analysis*
+│   ├── rules/                                         # SHARED rules (flat directory)
+│   │   ├── google-testing-best-practices.md           # Fundamental Google unit testing rules
+│   │   ├── rust-polars-plotters.md                    # Rust / Polars 0.54 / Tokio / Plotters constraints
+│   │   ├── recsys-metrics-math.md                     # RecSys metric & hypersphere definitions
+│   │   └── comparison-schema-contract.md              # Downstream compare_post_training_analysis contract
+│   ├── skills/                                        # SHARED reusable workflows
+│   │   ├── cold-start-movies-simulation-recipe/
+│   │   │   └── SKILL.md
+│   │   └── cold-start-users-simulation-recipe/
+│   │       └── SKILL.md
+│   └── agents/                                        # Custom Agents (mainAgent + subagent symmetry)
+│       ├── pta-builder/
+│       │   ├── agent.md                               # Binds shared (//) + private (relative) customizations
+│       │   ├── rules/
+│       │   │   └── pta-write-scope.md                 # Strict write-scope & clean-room boundary
+│       │   └── skills/
+│       │       ├── rust-eval-verification/
+│       │       │   ├── SKILL.md
+│       │       │   └── scripts/verify_eval_suite.sh   # Stale cleanup + write-scope + cargo tests
+│       │       └── python-parity-audit/
+│       │           └── SKILL.md
+│       └── test-auditor/
+│           └── agent.md                               # Read-only Google-testing & math/schema reviewer
+└── inference_src/
+    └── test/rust/test/
+        └── post_training_analysis_by_agent.rs         # Generated target file
+```
+
+## Quick Start (`agy` CLI), Dec 2026:
+
+1. Launch `agy --sandbox` from the repository root and sign in 
+    to use an AI plan: select  **Google OAuth** (not a GCP project)
+2. Select model & effort: `/model` -> **Gemini 4 Neon**, `/effort` -> **High**.
+3. Switch to the specialized builder agent via `/agents` -> **`pta-builder`**.
+4. Submit the blueprint:
+   ```text
+   Read and execute @MAIN_PROMPT.md in full, running rust-eval-verification after each slice.
+   ```
+5. To toggle off clean-room exclusions when you are no longer running the blind experiment, set `"enabled": false` in `.agents/clean_room_policy.json`.

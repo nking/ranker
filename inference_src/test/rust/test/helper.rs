@@ -24,8 +24,10 @@ pub fn get_project_dir() -> Option<PathBuf> {
 
 #[allow(dead_code)]
 pub fn get_bin_dir() -> Option<PathBuf> {
-    // Call the previous function and map the path if found
-    get_project_dir().map(|proj_dir| proj_dir.join("bin"))
+    match get_project_dir() {
+        Some(proj_dir) => Some(proj_dir.join("bin")),
+        None => Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-output")),
+    }
 }
 
 #[allow(dead_code)]

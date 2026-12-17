@@ -35,16 +35,15 @@ const DEFAULT_RERANKER_BATCH_SIZE: usize = 2;
 // `max_history` and `num_candidates` are hyperparameters of the ranker model.
 #[derive(Debug)]
 pub struct Orchestrator {
-    query_model: QueryModelClient,
-    ranker_model: RankerModelClient,
-    reranker_model: RerankerModelClient,
+    query_model: QueryModelClient, // TwoTower Query Model client and metadata.  combined with searcher is Stage 1.
+    ranker_model: RankerModelClient,  // Ranker Model client and metadata.  This is Stage 2.
+    reranker_model: RerankerModelClient, // Reranker Model client and metadata.  This is Stage 3.
 
-    searcher: ArcSwap<Searcher>,    // updatable
-    user_history: Arc<UserHistory>, // can be made updatable in future
-    user_db: UserDb,
-    ranker_n_local_devices: usize,
-    reranker_batch_size: usize,
-    persisted_index_path: PathBuf,
+    searcher: ArcSwap<Searcher>,    // ANN search index constructed with movies
+    user_history: Arc<UserHistory>, // holds user history information.  can form UsersRequest instances.
+    user_db: UserDb,                // holds the movielens user catalog data
+    ranker_n_local_devices: usize,  // the number of local devices that the Ranker model is running on
+    persisted_index_path: PathBuf,  // path for persisted searcher index to make reloads faster.
 }
 
 impl Orchestrator {
@@ -101,18 +100,8 @@ impl Orchestrator {
             user_history: Arc::new(user_history),
             user_db,
             ranker_n_local_devices,
-            reranker_batch_size: DEFAULT_RERANKER_BATCH_SIZE,
             persisted_index_path: persisted_index_path.as_ref().to_path_buf(),
         })
-    }
-
-    pub fn with_reranker_batch_size(mut self, batch_size: usize) -> Self {
-        self.reranker_batch_size = batch_size.max(1);
-        self
-    }
-
-    pub fn set_reranker_batch_size(&mut self, batch_size: usize) {
-        self.reranker_batch_size = batch_size.max(1);
     }
 
     pub fn get_query_models_path(&self) -> &str {
@@ -758,7 +747,7 @@ impl Orchestrator {
     pub async fn _approx_nearest_neighbors_impl(
         &self,
         users_req: &UsersRequest,
-        _original_user_ids: Option<&[i32]>,
+        original_user_ids: Option<&[i32]>,
         user_history: &UserHistory,
         searcher: &Searcher,
     ) -> Result<Response<CandidatesResponse>, Status> {
@@ -776,7 +765,7 @@ impl Orchestrator {
             ));
         }
 
-        let user_ids0: &[i32] = match _original_user_ids {
+        let user_ids0: &[i32] = match original_user_ids {
             Some(slice) => {
                 if slice.len() != n_users {
                     return Err(Status::invalid_argument(format!(
@@ -1124,6 +1113,9 @@ impl Orchestrator {
 
         let reranker_metadata = &reranker_bundle.metadata;
 
+        //TODO: may need logic to set based on device type
+        let reranker_batch_size = reranker_metadata.per_device_eval_batch_size;
+
         if num_candidates != ranker_metadata.num_candidates {
             return Err(Status::invalid_argument(format!(
                 "Input candidate count ({num_candidates}) must match ranker num_candidates ({})",
@@ -1213,8 +1205,8 @@ impl Orchestrator {
             );
 
             // Stage 3: micro-batch through Qwen2.5 reranker
-            for start2 in (0..n_users_i).step_by(self.reranker_batch_size) {
-                let end2 = (start2 + self.reranker_batch_size).min(n_users_i);
+            for start2 in (0..n_users_i).step_by(reranker_batch_size) {
+                let end2 = (start2 + reranker_batch_size).min(n_users_i);
 
                 let batch_user_ids = &chunk_user_ids[start2..end2];
                 let batch_timestamps = &chunk_timestamps[start2..end2];

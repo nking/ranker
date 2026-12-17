@@ -6,10 +6,20 @@ the Two-tower bi-encoder + Scann or USearch for retrieval.
 part 2 is the ranker (list-wise cross-encoder) in this project.
 part 3 is the reranker (fine-tuned pretrained list-wise cross-encoder).
 
-this project will create a ranker from
-the Jax AI Stack + Rax.
-It will use a kubeflow pipeline for an MlOps pipeline.
+This project creates and trains a ranker from the Jax AI Stack + Rax.
+It has a few options for MLOps training pipelines including a kubeflow
+pipeline, an xmanager pipeline, and a bash/python pipeline for use on Kaggle GPUs.
 
+The project also has 
+export_src: a python tree for exporting the trained model checkpoint into a 
+tensorflow saved model
+inference_src: a rust tree for end-to-end inference.
+
+Added recently are files to run Antigravity sub-agents, one to create the
+post training analysis script.   The idea was to learn how to write an
+agent that could write the equivalent of post_training_analysis.rs.
+
+The other recommender projects that this ranker is part of:
 part 1 can be found at:
 https://github.com/nking/recommender_systems.git
 and
@@ -21,11 +31,11 @@ https://github.com/nking/reranker.git
 A Kaggle notebook has been made to train this project's models 
 on Kaggle T4x2 GPUs:
     https://www.kaggle.com/code/nicholeasuniquename/ranker-cross-encoder-w-gatv2/
-and the saved checkcpoint and exported saved model are present in
+and the saved checkpoint and exported saved model are present in
 this project's src/test/resource branch
 
 to initialize this project's data structures, you need to clone
-the recommender_systems github project in a sibline directory,
+the recommender_systems github project in a sibling directory,
 then use the following scripts to generate data and copy it to ranker:
    pre_training_data.sh
    pre_training_data_copy_to_ranker.sh
@@ -43,8 +53,10 @@ The Jetbrains RustRover IDE is a great IDE to use with this
 project not only for Rust used in inference_src branch, but
 for Python (as a plugin) used in the other branches.
 
+Gemini was heavily used throughout this project.
+
 --------------------------------------------------
-some details about the model
+some details about the ranker model
 
 - base layer is an instance of jraphx.nn.GATv2Conv
   which is the jraphx implementation of the
@@ -102,77 +114,142 @@ some details about the model
 
 project directory hierarchy:
 
-├── src/       
-│   ├──main/   
-│   │   ├── python/movie_lens_ranker  # Core JAX/AI Application Code 
-│   ├──test/   
-│   │   ├── python/movie_lens_ranker  # Tests for Main Branch
-│   |   └── resources                 #data for tests
-│   |         └── model_repositories  #trained models
-├── deploy/                                       # Yaml Files (No executable code)
-│   ├── compose/                                  # Local Docker Compose configurations
-│   │   ├── docker-compose.yaml                   # Combines app + dbs
-│   │   ├── docker-compose-TFS.yaml               # TFS hosting of the tower Query model and Ranker model
-│   │   ├── docker-compose-TFS-candidate.yaml     # TFS hosting of the tower Candidate model
-│   │   └── docker-compose-dbs.yaml               # the 3 database containers
-│   │   └── docker-compose-reranker.yaml          # triton hosting of the SFT LLM reranker
-│   └── k8s/                          # Native Kubernetes definitions
-│       ├── rbac.yaml                 # Role & RoleBindings
-│       ├── databases/                # Manifests for your local DBs (replacing compose)
-│       └── trainjob.yaml             # Kubeflow Trainer v2 YAML template
-│   
-├── orchestration/                  # Python Advanced Launchers & Runners   
-│   ├── k8s/   
-│   |   └── util_*.py               # Python utility scripts for kind, k8s, and KFP calls   
-│   |   └── run_app.sh              # Bash script to use kubectl to run cluster, dbs, and app-runner   
-│   |   └── run_app_trainer.sh      # Bash script to use kubectl to run cluster, dbs, and Trainer v2   
-│   |   └── run_app_trainer.py      # Python script to use kubectl, kind, k8s to run cluster, dbs, and Trainer v2   
-│   │   └── run_app_trainer_kfp.py  # Python script to build/run KFP pipeline   
-│   ├── xmanager/                   # Xmanager and Docker files
-│   │   └── launcher_pipeline.py    # XManager script (xm_local + docker socket)
-│   
-├── scripts/                        # Operational Bash/Utility Scripts   
-├── Dockerfile_*                    # Image Dockerfiles   
-├── requirements*.txt               # Python application dependencies   
-└── README.md   
-└── pyproject.toml   
+```text
 
-Then the sources for the export (needs tensorflow + orbax), inference (needs rust and tensorflow)
-export_src
-│   ├── pyproject.toml
+├── src                                 # ranker source code tree
+│   ├── drafts
+│   │   └── python
+│   │       └── movie_lens_ranker
 │   ├── main
-│   |   └── python                  
-│   |        └── movie_lens_ranker_export
+│   │   └── python
+│   │       └── movie_lens_ranker
+│   └── test
+│       ├── python
+│       │   └── movie_lens_ranker
+│       └── resources
+│           ├── checkpoint-bucket
+│           ├── data
+│           └── model_repositories
+│
+├── deploy                                     # Yaml Files (No executable code)
+│   ├── compose                                # Local Docker Compose configurations
+│   │   ├── docker-compose-dbs.yaml            # the 3 database containers used in ranker tests
+│   │   ├── docker-compose-TFS.yaml            # TFS hosting of the tower Query model and Ranker model
+│   │   ├── docker-compose-reranker-cpu.yaml   # triton hosting of the SFT LLM reranker
+│   │   ├── docker-compose-TFS-candidate.yaml  # TFS hosting of the tower Candidate model
+│   └── k8s                        # Native Kubernetes definitions
+│       ├── rbac.yaml              # Role & RoleBindings
+│       ├── dbs.yaml               # Manifests for your local DBs (replacing compose)
+│       ├── app-runner.yaml
+│       ├── kind-cluster.yaml
+│       ├── secrets.yaml
+│       └── train_job.yaml         # Kubeflow Trainer v2 YAML template
+│
+├── orchestration                       # Python Advanced Launchers & Runners
+│   ├── k8s
+│   │   ├── run_app.sh                  # Bash script to use kubectl to run cluster, dbs, and app-runner
+│   │   ├── run_app_trainer.sh          # Bash script to use kubectl to run cluster, dbs, and Trainer v2
+│   │   ├── run_app_trainer.py          # Python kubectl, kind, k8s to run cluster, dbs, and Trainer v2
+│   │   ├── run_app_trainer_kfp.py      # Python script to build/run KFP pipeline
+│   │   └── util_*.py                   # Python utility scripts for kind, k8s, and KFP calls
+│   └── xmanager                        # Xmanager and Docker files
+│       └── launcher_pipeline.py        # XManager script (xm_local + docker socket)
+│
+├── docs
+│   ├── misc
+│   └── mlops                      # Design and Analysis documentation
+│       └── model_analysis
+│
+├── export_src                     # tree to export trained ranker model
+│   ├── main
+│   │   └── python
+│   │       └── movie_lens_ranker_export
 │   ├── test
-│       └── python 
-│            └── movie_lens_ranker_export
-|                    └── test_export.py     # script to export an orbax checkpoint to TF SavedModel
-|
-inference_src                       # code for the end-to-end inference using rust
-│   ├── Cargo.toml                  # Cargo workspace root
-    ├── pyproject.toml              # builds lean `reranker_prompt` wheel (glibc 2.39)
-    ├── reranker_prompt/            # lean crate
-    │   ├── Cargo.toml
-    │   └── src/
-    │       ├── lib.rs
-    │       ├── movie_catalog.rs                      # Reads (movie_id, title, genres) from movies.parquet
-    │       ├── movie_tiers.rs                        # Reads movie_tiers.json (NDJSON)
-    │       ├── reranker_prompt_formatter.rs          # Core formatter + minijinja + rayon
-    │       └── python_bindings.rs                    # Compiled only with `--features python`
-    ├── main/
-    │   └── rust/                                     # `inference_engine`
-    │       ├── Cargo.toml                            #  depends on `reranker_prompt`
-    │       └── src/
-    │           ├── lib.rs                            # list modules and tests
-    │           └── reranker_prompt_formatter.rs      # thin bridge connecting `UserHistory` -> `reranker_prompt`
-    └── test/
-        └── rust/
-            └── test/
-                └── reranker_prompt_formatter_test.rs # unit + integration tests
+│   │   ├── python
+│   │   │   └── movie_lens_ranker_export
+│   │   └── resources
+│   ├── pyproject.toml
+│   └── README.txt
+│
+├── inference_src                           # code for the end-to-end inference using rust
+│   ├── Cargo.lock
+│   ├── Cargo.toml                          # Cargo workspace root
+│   ├── main
+│   │   └── rust                            # `inference_engine`
+│   │       ├── config
+│   │       ├── proto
+│   │       ├── src
+│   │       │    ├── lib.rs                        # list modules and tests
+│   │       │    └── reranker_prompt_formatter.rs  # thin bridge `UserHistory` -> `reranker_prompt
+│   │       ├── build.rs
+│   │       ├── Cargo.toml                         # depends on `reranker_prompt`
+│   │       └── README.txt
+│   ├── reranker_prompt                            # lean crate, used locally and wheel is used in python
+│   │   ├── src
+│   │   │   ├── lib.rs
+│   │   │   ├── movie_catalog.rs              # Reads (movie_id, title, genres) from movies.parquet
+│   │   │   ├── movie_tiers.rs                # Reads movie_tiers.json (NDJSON)
+│   │   │   ├── python_bindings.rs            # Compiled only with `--features python`
+│   │   │   └── reranker_prompt_formatter.rs  # Core formatter + minijinja + rayon
+│   │   └── Cargo.toml
+│   ├── test
+│   │   └── rust
+│   │       ├── resources
+│   │       └── test
+│   ├── pyproject.toml                      # builds lean `reranker_prompt` wheel (glibc 2.39)
+│   └── requirements.txt
+│
+├── scripts/                            # Operational Bash/Utility Scripts
+├── Dockerfile_*                        # Image Dockerfiles
+├── *.sh                                # various handy scripts
+├── LICENSE
+├── pyproject.toml
+├── pytest.ini
+├── r3.txt
+├── README.md
+├── requirements*.txt                  # Python application dependencies
+│── todo.txt
+│
+│  #### =================== Antigravity files ========================= ####
+├── .geminiignore                                      # Indexing noise reduction (not a security boundary)
+├── AGENTS.md                                          # Lean repo-wide engineering constitution
+├── MAIN_PROMPT.md                                     # Spec-Driven Development blueprint for PTA build
+├── reference/
+│   └── retrieval_post_training_analysis.py            # Authoritative Stage-1 Python parity reference
+├── .agents/
+│   ├── hooks.json                                     # Portable PreToolUse + SessionStart guardrails
+│   ├── clean_room_policy.json                         # Repo-relative read/shell deny policy
+│   ├── scripts/
+│   │   ├── clean_room_guard.py                        # Fail-closed PreToolUse hook (file + shell guards)
+│   │   └── clean_stale_pta_artifacts.sh               # Purges stale target/*/deps/post_training_analysis*
+│   ├── rules/                                         # SHARED rules (flat directory)
+│   │   ├── google-testing-best-practices.md           # Fundamental Google unit testing rules
+│   │   ├── rust-polars-plotters.md                    # Rust / Polars 0.54 / Tokio / Plotters constraints
+│   │   ├── recsys-metrics-math.md                     # RecSys metric & hypersphere definitions
+│   │   └── comparison-schema-contract.md              # Downstream compare_post_training_analysis contract
+│   ├── skills/                                        # SHARED reusable workflows
+│   │   ├── cold-start-movies-simulation-recipe/
+│   │   │   └── SKILL.md
+│   │   └── cold-start-users-simulation-recipe/
+│   │       └── SKILL.md
+│   └── agents/                                        # Custom Agents (mainAgent + subagent symmetry)
+│       ├── pta-builder/
+│       │   ├── agent.md                               # Binds shared (//) + private (relative) customizations
+│       │   ├── rules/
+│       │   │   └── pta-write-scope.md                 # Strict write-scope & clean-room boundary
+│       │   └── skills/
+│       │       ├── rust-eval-verification/
+│       │       │   ├── SKILL.md
+│       │       │   └── scripts/verify_eval_suite.sh   # Stale cleanup + write-scope + cargo tests
+│       │       └── python-parity-audit/
+│       │           └── SKILL.md
+│       └── test-auditor/
+│           └── agent.md                               # Read-only Google-testing & math/schema reviewer
+└── inference_src/
+    └── test/rust/test/
+        └── post_training_analysis_by_agent.rs         # Generated target file
 
-
-
-tf_c++_op_src
+```
 
 
 --------------------------------------------------

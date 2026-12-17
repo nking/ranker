@@ -310,8 +310,7 @@ impl TestHarness {
             config.movie_tiers_path,
         )
         .await
-        .expect("Failed to initialize Orchestrator")
-        .with_reranker_batch_size(reranker_batch_size);
+        .expect("Failed to initialize Orchestrator");
 
         // Load DataFrames (including per-split positive and full ratings for Data Shift EMD analysis)
         let train_liked_uri = ratings_map.get("train_liked").unwrap().as_str();

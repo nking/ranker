@@ -1,0 +1,27 @@
+# NOTE: Ignore files reduce context noise and indexing load, but are NOT a hard
+# security boundary in Antigravity CLI. Hard read/shell enforcement lives in:
+#   .agents/hooks.json + .agents/clean_room_policy.json + .agents/scripts/clean_room_guard.py
+
+# Clean-room excluded reference implementation & compiled Cargo artifacts
+inference_src/test/rust/test/post_training_analysis.rs
+inference_src/main/rust/target/
+inference_src/target/
+target/
+**/target/
+
+# Generated evaluation artifacts & binary model weights
+bin/post_training_analysis_*/
+bin/parquet_metrics_*/
+*.parquet
+*.bin
+*.onnx
+*.safetensors
+*.pt
+*.pth
+
+# VCS, IDE, and Python caches
+.git/
+.idea/
+.vscode/
+__pycache__/
+.venv/
