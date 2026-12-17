@@ -7,10 +7,8 @@ model: inherit
 commandExecutionPolicy: sandbox
 tools:
   - read_file
-  - grep_search
-  - find_by_name
-  - list_dir
   - run_command
+  - send_message
 rules:
   - //.agents/rules/google-testing-best-practices.md
   - //.agents/rules/rust-polars-plotters.md

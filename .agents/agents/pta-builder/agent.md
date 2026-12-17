@@ -5,6 +5,13 @@ mainAgent: true
 subagent: true
 model: inherit
 commandExecutionPolicy: sandbox
+tools:
+  - read_file
+  - write_file
+  - edit_file
+  - run_command
+  - invoke_subagent
+  - send_message
 rules:
   - //.agents/rules/google-testing-best-practices.md
   - //.agents/rules/rust-polars-plotters.md
