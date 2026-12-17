@@ -19,7 +19,8 @@ Overview of antigravity project files:
 ├── .gitignore                                         # Excludes Cargo target/, outputs, IDE files
 ├── .geminiignore                                      # Indexing noise reduction (not a security boundary)
 ├── AGENTS.md                                          # Lean repo-wide engineering constitution
-├── MAIN_PROMPT.md                                     # Spec-Driven Development blueprint for PTA build
+├── antigravity_prompts/
+│   └── post_training_analysis.md                      # build post_training_analysis_by_agent.rs (pta)
 ├── reference/
 │   └── retrieval_post_training_analysis.py            # Authoritative Stage-1 Python parity reference
 ├── .agents/
