@@ -217,6 +217,13 @@ def main() -> None:
                     "Search query blocked by clean-room policy: searching for "
                     "`post_training_analysis.rs` is not permitted."
                 )
+            if kl in {"glob", "includes", "include"} and re.search(
+                r"(?:^|[/{,])docs(?:/|$|[},])", val, re.IGNORECASE
+            ):
+                deny(
+                    "Search glob/include blocked by clean-room policy: searching inside "
+                    "`docs/` is not permitted."
+                )
 
     allow()
 

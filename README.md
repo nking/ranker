@@ -215,7 +215,6 @@ project directory hierarchy:
 ├── AGENTS.md                                          # Lean repo-wide engineering constitution
 ├── antigravity_prompts/
 │   └── post_training_analysis.md                      # build post_training_analysis_by_agent.rs (pta)
-├── MAIN_PROMPT.md                                     # Spec-Driven Development blueprint for PTA build
 ├── reference/
 │   └── retrieval_post_training_analysis.py            # Authoritative Stage-1 Python parity reference
 ├── .agents/

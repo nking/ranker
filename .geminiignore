@@ -2,14 +2,19 @@
 # security boundary in Antigravity CLI. Hard read/shell enforcement lives in:
 #   .agents/hooks.json + .agents/clean_room_policy.json + .agents/scripts/clean_room_guard.py
 
-# Clean-room excluded reference implementation & compiled Cargo artifacts
+# Clean-room excluded reference implementation, docs, and compiled Cargo artifacts
 inference_src/test/rust/test/post_training_analysis.rs
+docs/
 inference_src/main/rust/target/
 inference_src/target/
 target/
 **/target/
 
-# Generated evaluation artifacts & binary model weights
+# Large model checkpoints, datasets, and generated evaluation artifacts
+src/test/resources/checkpoint-bucket/
+src/test/resources/model_repositories/
+src/test/resources/data/
+export_src/test/resources/
 bin/post_training_analysis_*/
 bin/parquet_metrics_*/
 *.parquet

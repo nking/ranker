@@ -8,7 +8,9 @@
     "inference_src/target",
     "inference_src/target/**",
     "target",
-    "target/**"
+    "target/**",
+    "docs",
+    "docs/**"
   ],
   "protected_basenames": [
     "post_training_analysis.rs"
@@ -20,6 +22,7 @@
   "shell_forbidden_regexes": [
     "(?i)(?:^|[^A-Za-z0-9_])post_training_analysis\\.rs(?:$|[^A-Za-z0-9_])",
     "(?i)(?:^|[^A-Za-z0-9_])post_training_analysis(?!_by_agent)(?:[^A-Za-z0-9_]|$)",
-    "(?i)\\b(?:cat|head|tail|less|more|nl|sed|awk|grep|rg|ag|ack|find|fd|ls|tree|strings|nm|objdump|readelf|hexdump|xxd|od|file|tar|zip|unzip|cp|mv|ln|python|python3|perl|ruby|node|base64|git)\\b[^\\n|;&]*\\b(?:inference_src/(?:main/rust/)?target|(?:\\./)?target/)"
+    "(?i)\\b(?:cat|head|tail|less|more|nl|sed|awk|grep|rg|ag|ack|find|fd|ls|tree|strings|nm|objdump|readelf|hexdump|xxd|od|file|tar|zip|unzip|cp|mv|ln|python|python3|perl|ruby|node|base64|git)\\b[^\\n|;&]*\\b(?:inference_src/(?:main/rust/)?target|(?:\\./)?target/)",
+    "(?i)\\b(?:cat|head|tail|less|more|nl|sed|awk|grep|rg|ag|ack|find|fd|ls|tree|strings|file|tar|zip|unzip|cp|mv|ln|python|python3|perl|ruby|node|base64|git|cd)\\b[^\\n|;&]*(?:^|[\\s\\\"'=/:])(?:\\./|\\.\\./)*docs(?:/|$|[\\s\\\"'|;&])"
   ]
 }
