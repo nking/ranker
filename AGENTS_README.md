@@ -64,6 +64,18 @@ Overview of antigravity project files:
 3. Switch to the specialized builder agent via `/agents` -> **`pta-builder`**.
 4. Submit the blueprint:
    ```text
-   Read and execute Read and execute @antigravity_prompts/post_training_analysis.md in full, running rust-eval-verification after each slice.
+  Read and execute @antigravity_prompts/post_training_analysis.md in full, running rust-eval-verification after each slice.
    ```
 5. To toggle off clean-room exclusions when you are no longer running the blind experiment, set `"enabled": false` in `.agents/clean_room_policy.json`.
+
+## Quick Start with Antigravity IDE, Dec 2026, Antigravity IDE Version: 2.10.0
+Note: this approach is not recommended above the CLI approach because the agent
+is not selectable.
+
+on the right hand side of the IDE are the AI settings and prompt UI.
+Make sure settings are as wanted.
+
+In the prompt at the bottom of the panel enter:
+
+Delegate to the pta-builder subagent (or follow @.agents/agents/pta-builder/agent.md directly) to read and execute @antigravity_prompts/post_training_analysis.md in full, strictly honoring @.agents/agents/pta-builder/rules/pta-write-scope.md and running rust-eval-verification after each slice.
+
