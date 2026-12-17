@@ -1784,6 +1784,8 @@ mod post_training_analysis {
             &cross_metric_json,
         )?;
 
+        println!("{}", format_output_location_banner(&summary_dir, &parquet_dir));
+
         Ok(())
     }
 
@@ -6769,6 +6771,24 @@ mod post_training_analysis {
         Ok(())
     }
 
+    /// Formats a concise completion banner displaying resolved paths for persisted
+    /// summary JSON/PNG artifacts and Parquet metric tables.
+    pub fn format_output_location_banner(summary_dir: &Path, parquet_dir: &Path) -> String {
+        let resolved_summary =
+            fs::canonicalize(summary_dir).unwrap_or_else(|_| summary_dir.to_path_buf());
+        let resolved_parquet =
+            fs::canonicalize(parquet_dir).unwrap_or_else(|_| parquet_dir.to_path_buf());
+        format!(
+            "\n================================================================================\n\
+             [POST-TRAINING ANALYSIS COMPLETE] Persisted artifacts written to:\n\
+             \x20 - Summary JSONs & Diagnostic PNGs: {}\n\
+             \x20 - Parquet Metrics:                 {}\n\
+             ================================================================================",
+            resolved_summary.display(),
+            resolved_parquet.display()
+        )
+    }
+
     // =========================================================================
     // FAST SYNTHETIC UNIT TESTS (Google Testing Best Practices — Hermetic)
     // =========================================================================
@@ -8335,6 +8355,53 @@ mod post_training_analysis {
             assert!(sm_loaded["analysis_metadata"].is_object());
             assert!(sm_loaded["cross_metric_analysis"].is_object());
             Ok(())
+        }
+
+        #[test]
+        fn test_format_output_location_banner_displays_resolved_summary_and_parquet_paths()
+        -> AnyResult<()> {
+            let tmp = tempfile::tempdir()?;
+            let summary_dir = tmp.path().join("post_training_analysis_q01_r03_rr01");
+            let parquet_dir = tmp.path().join("parquet_metrics_q01_r03_rr01");
+            fs::create_dir_all(&summary_dir)?;
+            fs::create_dir_all(&parquet_dir)?;
+
+            let banner = format_output_location_banner(&summary_dir, &parquet_dir);
+
+            let expected_summary = fs::canonicalize(&summary_dir)?;
+            let expected_parquet = fs::canonicalize(&parquet_dir)?;
+            assert!(
+                banner.contains(&expected_summary.display().to_string()),
+                "expected canonicalized summary_dir {:?} in banner, got:\n{}",
+                expected_summary,
+                banner
+            );
+            assert!(
+                banner.contains(&expected_parquet.display().to_string()),
+                "expected canonicalized parquet_dir {:?} in banner, got:\n{}",
+                expected_parquet,
+                banner
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn test_format_output_location_banner_falls_back_when_dirs_do_not_exist() {
+            let missing_summary = PathBuf::from("nonexistent_dir/post_training_analysis_q01");
+            let missing_parquet = PathBuf::from("nonexistent_dir/parquet_metrics_q01");
+
+            let banner = format_output_location_banner(&missing_summary, &missing_parquet);
+
+            assert!(
+                banner.contains("nonexistent_dir/post_training_analysis_q01"),
+                "expected fallback summary_dir in banner, got:\n{}",
+                banner
+            );
+            assert!(
+                banner.contains("nonexistent_dir/parquet_metrics_q01"),
+                "expected fallback parquet_dir in banner, got:\n{}",
+                banner
+            );
         }
     }
 }
