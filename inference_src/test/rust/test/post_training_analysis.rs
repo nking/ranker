@@ -2,6 +2,21 @@
 //! Post-Training Evaluation & Diagnostic Suite (`post_training_analysis.rs`)
 //! ============================================================================
 //!
+//! # Usage
+//! # Fast hermetic unit tests (debug cache, matches verify_eval_suite.sh)
+//! cd inference_src
+//! cargo test -p inference_engine --test post_training_analysis unit_tests -- --nocapture
+//!
+//! # Full real-data post-training analysis (release mode; caches in inference_src/target/release)
+//! cd inference_src
+//! cargo test -p inference_engine --release --test post_training_analysis -- --ignored --nocapture --test-threads=1
+//!
+//! # List or run a single ignored real-data entrypoint
+//! cargo test -p inference_engine --test post_training_analysis -- --list --ignored
+//! cargo test -p inference_engine --release --test post_training_analysis <test_fn_name> -- --exact --ignored --nocapture
+//!
+//! ============================================================================
+//!
 //! End-to-end offline evaluation harness for the 3-stage recommender funnel:
 //!   - Stage 1 (`Stage1`): Two-Tower DNN Query/Candidate Retrieval + USearch ANN (@100, @20)
 //!   - Stage 2 (`Stage1Stage2`): + GATv2 Graph Ranker (@20)
