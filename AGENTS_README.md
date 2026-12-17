@@ -2,6 +2,9 @@
 
 Google Antigravity workspace configuration for clean-room generation, testing, and auditing of `inference_src/test/rust/test/post_training_analysis_by_agent.rs` (and extensible to future agents across the `ranker` repository).
 
+The project is meant to start with a stub and implement the remaining structure.
+To run it from scratch, see the instructions at the bottom of this file.
+
 Overview of antigravity project files:
     AGENTS.md:  
         universal repo-wide invariants shared by every agent (architecture, determinism, DbC, testing bar)
@@ -58,7 +61,8 @@ Overview of antigravity project files:
 ```
 
 ## Quick Start (`agy` CLI), Dec 2026:
-
+0. copy the stub over the file to write:
+   cp inference_src/test/rust/test/post_training_analysis_by_agent.rs_stub inference_src/test/rust/test/post_training_analysis_by_agent.rs
 1. Launch `agy --sandbox` from the repository root and sign in 
     to use an AI plan: select  **Google OAuth** (not a GCP project)
 2. Select model & effort: `/model` -> **Gemini 4 Neon**, `/effort` -> **High**.
