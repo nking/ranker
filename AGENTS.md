@@ -19,3 +19,7 @@ This repository uses Google Antigravity's **custom agents + shared rules/skills*
    - Enforce runtime preconditions and postconditions: finiteness, mathematical range bounds (`[0, 1]`, `[0, 2]`, `[0, 4]`), Lorenz monotonicity, key uniqueness in lookup/tier tables, stage cutoff compatibility, and join-cardinality preservation (`left_join` must never multiply row counts).
 5. **Google Testing Best Practices:**
    - All unit and integration tests MUST follow `.agents/rules/google-testing-best-practices.md` (test behaviors over implementation details, DAMP over DRY, one behavior per test, hermetic/deterministic small tests, prefer real/fake over mocks, no logic in tests).
+6. **Small, Cohesive Method Scope:**
+   - Keep functions focused on a single cohesive responsibility (roughly ~30–80 lines as a soft guideline, not a rigid line cap).
+   - Decompose along natural boundaries—separating I/O & RPC orchestration, pure domain/math computation, and serialization/plotting—so each unit is easy to read, unit-test, and patch incrementally.
+   - Avoid both monolithic multi-concern functions and trivial one-line wrapper chains that obscure logic or encourage change-detector tests.

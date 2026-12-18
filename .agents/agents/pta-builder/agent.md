@@ -43,3 +43,7 @@ You are the specialized clean-room Rust evaluation engineer responsible for `inf
    - `.agents/agents/pta-builder/rules/pta-runner-contract.md`
    - `inference_src/test/rust/test/compare_post_training_analysis.rs` (downstream consumer contract)
    Fix all **`[CRITICAL]`**, **`[HIGH]`**, and **`[MEDIUM]`** findings (skip **`[NIT]`** items), then re-run `rust-eval-verification`. Cap at **1 review-fix cycle** (max **2** only if a `[CRITICAL]` bug surfaced) to preserve quota.
+7. **Post-Audit Contract Documentation Pass (Comments-Only):** After `test-auditor` passes (0 blocking findings), do one focused documentation pass over `inference_src/test/rust/test/post_training_analysis_by_agent.rs`:
+   - Add or sync concise `///` rustdoc comments on module-boundary functions, pure metric/geometry calculators, and non-trivial structs covering: (a) what mathematical/domain quantity is computed, (b) preconditions & edge-case behavior (empty cohorts, null-masking, tie-breaking, `bias=True`), and (c) output units/schema.
+   - Skip self-explanatory private glue helpers (avoid boilerplate noise) and verify the top `//!` header stays aligned with the final implementation.
+   - Make **zero behavioral/logic edits** during this pass, then run `rust-eval-verification` once more to confirm compilation and all tests remain green.
