@@ -1,6 +1,17 @@
 {
   "enabled": true,
   "description": "Portable repo-relative clean-room policy enforced by .agents/hooks.json (PreToolUse) across Antigravity CLI, Desktop App, and IDE.",
+  "deny_outside_repo": true,
+  "allow_outside_repo_paths": [
+    "/dev/null",
+    "/dev/stdout",
+    "/dev/stderr"
+  ],
+  "allow_outside_repo_executables": [
+    "/bin/",
+    "/usr/bin/",
+    "/usr/local/bin/"
+  ],
   "deny_read_paths": [
     "inference_src/test/rust/test/post_training_analysis.rs",
     "inference_src/main/rust/target",
