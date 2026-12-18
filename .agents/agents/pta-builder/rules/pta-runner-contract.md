@@ -51,5 +51,6 @@ description: "PTA-builder-specific contract for the deterministic production ent
   - Any other/unrecognized mode string -> conservative `Some(250)` warm / `Some(150)` cold-start movies (never silently fall through to all ~5,000+ users on CPU serving; users can explicitly pass `PTA_RERANKER_MAX_USERS=all` when desired).
 - Apply the cold-start cap (`reranker_cold_start_max_users_override` or the mode default above) to the Cold-Start Movies Stage-3 evaluation as well.
 - Cover proportional tier-stratified prefix subsampling in `mod unit_tests` with tests asserting:
-  1. Selected tier counts match the input population's tier proportions (within largest-remainder rounding of `<= 1` user per tier), and
-  2. Smaller caps are strict prefixes of larger caps (`sub(10) == sub(25)[..10]`).
+  1. Selected tier counts match the input population's tier proportions (within largest-remainder rounding of `<= 1` user per tier),
+  2. Smaller caps are strict prefixes of larger caps (`sub(10) == sub(25)[..10]`), and
+  3. Immediately before chunking into Stage-3 micro-batches of `batch_size`, sort the selected user subset by `user_id` ascending so quantized serving sees deterministic batch-neighbor groupings.

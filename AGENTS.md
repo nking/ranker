@@ -23,3 +23,7 @@ This repository uses Google Antigravity's **custom agents + shared rules/skills*
    - Keep functions focused on a single cohesive responsibility (roughly ~30–80 lines as a soft guideline, not a rigid line cap).
    - Decompose along natural boundaries—separating I/O & RPC orchestration, pure domain/math computation, and serialization/plotting—so each unit is easy to read, unit-test, and patch incrementally.
    - Avoid both monolithic multi-concern functions and trivial one-line wrapper chains that obscure logic or encourage change-detector tests.
+7. **Document Fundamental Methods (Post-Audit Pass):**
+   - Document module-boundary / public functions, pure domain/metric calculators, and non-trivial structs/classes with concise doc comments (`///` rustdoc, docstrings, etc.) covering: (a) what mathematical/domain quantity is computed, (b) preconditions & edge-case behavior (empty inputs, null-masking, tie-breaking, statistical conventions), and (c) output schema/units.
+   - Skip self-explanatory private glue helpers.
+   - Re-run the component's verification suite afterward so a stray comment edit can never break compilation or tests.
