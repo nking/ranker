@@ -14,7 +14,7 @@ description: "PTA-builder-specific contract for the deterministic production ent
       Ok(())
   }
   ```
-  inside `mod post_training_analysis`.
+
 - Use `flavor = "multi_thread"` so Polars `.collect()` never panics on Tokio's default `current_thread` runtime.
 - Do **NOT** rename `test_analysis`, split it into multiple top-level integration tests, or mark it `#[ignore]`.
 - All fast hermetic synthetic tests MUST live inside `mod unit_tests` (`post_training_analysis::unit_tests::*`).

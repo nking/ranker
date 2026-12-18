@@ -511,7 +511,7 @@ mod post_training_analysis {
 
     /// Deterministic production entrypoint for the full real-data post-training analysis.
     /// Do NOT rename this function or add `#[ignore]`.
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_analysis() -> Result<(), Box<dyn Error>> {
         let _harness = TestHarness::new().await;
         // TODO: Implement the post-training evaluation suite, persist all JSON/Parquet/PNG
