@@ -20,9 +20,9 @@
 //!        - `PTA_R_VER`                         (i64, default: 3)
 //!        - `PTA_RR_VER`                        (i64, default: 1)
 //!        - `PTA_STAGE`                         (Stage1|s1|1, Stage1Stage2|s12|2, Stage1Stage2Stage3|s123|3; default: Stage1Stage2Stage3)
-//!        - `PTA_RERANKER_MAX_USERS`            (usize or "none", default: none)
-//!        - `PTA_RERANKER_COLD_START_MAX_USERS` (usize or "none", default: none)
-//!        - `PTA_RERANKER_BATCH_SIZE`           (usize or "none", default: none)
+//!        - `PTA_RERANKER_MAX_USERS`            (usize or "none"/"all", default: quantize-mode cap)
+//!        - `PTA_RERANKER_COLD_START_MAX_USERS` (usize or "none"/"all", default: quantize-mode cap)
+//!        - `PTA_RERANKER_BATCH_SIZE`           (usize or "none"/"all", default: model metadata batch size)
 //!
 //!   3. Fast hermetic synthetic unit tests only (no TFS/Triton servers required):
 //!        cd inference_src
@@ -52,39 +52,46 @@
 //! ----------------------------------------------------------------------------
 //! SUMMARY OF GENERATED OUTPUTS & FIGURES
 //! ----------------------------------------------------------------------------
-//! JSON Reports (`post_training_analysis_<suffix>/`):
-//!   - `analysis_metadata.json`                 Funnel mode, versions, cutoffs, Stage-3 sample/active rates
-//!   - `data_shifts.json`                       Train/Val/Test & Catalog tier EMDs + shift taxonomy
-//!   - `stratified_metrics.json`                Recall, Precision, NDCG, MRR (global, user-tier, movie-tier)
-//!   - `coverage.json`                          Catalog coverage, unbiased Gini, Shannon entropy, Lorenz shares
-//!   - `popularity_bias.json`                   Raw popularity delta + log2 popularity amplification vs test GT
-//!   - `diversity_metrics.json`                 Inter-list & intra-list diversity + random baselines
-//!   - `embedding_hubness.json`                 Retrieval N_k skewness, max hub, centroid correlation
-//!   - `contextual_hubness_k_<K>.json`          Stage-2 GATv2 anisotropy, contextual N_k & oversmoothing
+//! JSON Reports (`bin/post_training_analysis_<suffix>/`):
+//!   - `analysis_metadata.json`                 Funnel mode, versions, cutoffs, Stage-3 sample/active rates, evaluated slates
+//!   - `data_shifts.json`                       Train/Val/Test & Catalog tier EMDs + 4-shift taxonomy
+//!   - `stratified_metrics.json`                Recall, Precision, NDCG, MRR (global, user-tier, null-masked movie-tier)
+//!   - `coverage.json`                          Catalog coverage, unbiased Gini, Shannon entropy, interpolated Lorenz shares
+//!   - `popularity_bias.json`                   Raw popularity delta + log2 popularity amplification (global & per user-tier)
+//!   - `diversity_metrics.json`                 Inter-list & intra-list diversity + baselines (global & per user-tier)
+//!   - `embedding_hubness.json`                 Retrieval N_k population skewness, max hub, centroid r & per-user-tier N_k
+//!   - `contextual_hubness_k_<K>.json`          Stage-2 GATv2 user->top-K anisotropy (global & per user-tier), item centroid sim & N_k
 //!   - `rank_agreement_k_<K>[_reranker].json`   Stage-1->2 and Stage-2->3 slate overlap & Spearman rho
-//!   - `reranker_diagnostics.json`              Stage-3 latency, fallback rate, NDCG/MRR delta, net win rate
-//!   - `stratified_metrics_cold_start_*.json`   OOV=0 phantom movie & zero-history user simulations
-//!   - `twotower_embedding_diagnostics.json`    Stage-1 spherical summary + cross-modality gap (Stage1 mode)
-//!   - `gatv2_spherical_fidelity.json`          Stage-2 multi-context directional stability + cross-modality gap
-//!   - `hypersphere_geometry.json`              Wang & Isola Uniformity, Alignment & intrinsic k=20 hubness
-//!   - `cross_metric_analysis.json`             Cross-stage lift, churn-vs-lift & root-cause diagnoses
+//!   - `reranker_diagnostics.json`              Stage-3 latency, fallback rate, NDCG/MRR delta, win/loss/tie & net win rates
+//!   - `stratified_metrics_cold_start_*.json`   OOV=0 phantom movie & zero-history user simulations (full @100/@20/@5 ladder)
+//!   - `twotower_embedding_diagnostics.json`    Stage-1 spherical summary + cross-modality gap (emitted unconditionally)
+//!   - `gatv2_spherical_fidelity.json`          Stage-2 all-context multi-occurrence directional stability + cross-modality gap
+//!   - `hypersphere_geometry.json`              Wang & Isola Uniformity, Alignment & intrinsic k=20 hubness (TwoTower + GATv2)
+//!   - `cross_metric_analysis.json`             Cross-stage lift, churn-vs-lift, bias-vs-hubness & cold-start diagnoses
 //!   - `summary_metrics.json` / `summary_conclusions.json`  Master rollup & executive summary
+//!
+//! Per-Entity Parquet Tables (`bin/parquet_metrics_<suffix>/`):
+//!   - Exported per user (`user_id`, `user_tier`) and per item (`movie_id`, `movie_tier`)
+//!     so `compare_post_training_analysis.rs` can run paired hypothesis tests (paired t /
+//!     Wilcoxon / bootstrap CIs) on identical user/item cohorts across model versions.
 //!
 //! Diagnostic Figures (PNG):
 //!   - `coverage_plots/lorenz_curve_top_<K>_<tag>.png`
-//!       Lorenz curve of item impression share with shaded Gini inequality area.
-//!   - `embedding_plots/<root>_{umap|tsne}_users_user_tier.png` (2 plots)
+//!       100-point interpolated Lorenz curve of item impression share with shaded Gini area.
+//!   - `embedding_plots/<root>_{umap|tsne}_users_user_tier.png` (2 plots per active modality)
 //!       Unit-normalized user embeddings colored by activity tier (0=Power, 1=Mid, 2=Light).
-//!   - `embedding_plots/<root>_{umap|tsne}_movies_movie_tier.png` (2 plots)
+//!   - `embedding_plots/<root>_{umap|tsne}_movies_movie_tier.png` (2 plots per active modality)
 //!       Unit-normalized movie embeddings colored by popularity tier (0=Head, 1=Torso, 2=Tail).
 //!   - `embedding_plots/<root>_umap_catalog_anchored_joint_users_movies.png`
 //!       Bipartite joint UMAP: users projected onto the movie manifold strictly via
 //!       top-15 User->Movie cosine cross-edges (eliminates intra-modality ring artifacts).
 //!   - `embedding_plots/<root>_umap_raw_stacked_joint_users_movies.png`
 //!       Raw uncentered stacked UMAP showing native modality cone separation on S^(d-1).
-//!   - `embedding_plots/<root>_{umap|tsne}_joint_users_movies.png` (2 plots)
+//!   - `embedding_plots/<root>_{umap|tsne}_joint_users_movies.png` (2 plots per active modality)
 //!       Modality-centered joint UMAP & t-SNE (subtracts mean user/movie centroids per
 //!       Liang et al., NeurIPS 2022). All 4 joint plots display `Top1 Sim` and `Gap` in title.
+//!     Note: Both `tower_embed_*` (Stage 1) and `gatv2_embed_*` (Stage 2, when active) render
+//!     the full 8-PNG suite so geometry shifts across stages can be inspected side-by-side.
 //!
 //! ----------------------------------------------------------------------------
 //! METRIC DEFINITIONS & INTERPRETATION GUIDE
@@ -93,57 +100,250 @@
 //! 1. DATA SHIFT ANALYSIS (`data_shifts.json`)
 //!    - Computes catalog movie-tier proportions and splits of P(X, Y) across `train`, `val`,
 //!      and `test`: P(X), P(Y=1|X) (raw & normalized), P(Y=1), and P(X|Y=1) for movie & user tiers.
-//!    - Normalized 1D Earth Mover's Distance (Wasserstein-1 in [0, 1]) over ordinal tiers:
+//!    - Normalized 1D Earth Mover's Distance (Wasserstein-1 in [0, 1]) over 3 ordinal tiers:
+//!        EMD(P, Q) = 0.5 * sum_{i=0..2} |CDF_P(i) - CDF_Q(i)|
 //!        * < 0.015: Excellent stability | 0.015-0.04: Moderate temporal drift | >= 0.04: High drift
 //!        * Catalog -> Train EMD > 0.025: Expected head-item concentration in organic ratings.
-//!    - Flags Covariate, Label, Concept, and Manifestation shifts.
+//!    - Flags Covariate, Label, Concept, and Manifestation shifts (threshold 0.015).
+//!    - Why this matters statistically: High Train->Test P(X) drift shifts baseline difficulty
+//!      and popularity mix; always verify two compared runs share the same split before
+//!      attributing metric deltas to model improvements.
 //!
 //! 2. STRATIFIED ACCURACY & RANKING (`stratified_metrics.json`)
-//!    - Recall@K, Precision@K, NDCG@K, MRR@K vs. hypergeometric random baselines (> 3x random =
-//!      strong signal), stratified by User Tier (0=Power, 1=Mid, 2=Light) and Movie Tier
-//!      (0=Head, 1=Torso, 2=Tail; masked to users with positives in each tier).
+//!    - Recall@K, Precision@K, NDCG@K, MRR@K (mean & std) vs. analytical hypergeometric random
+//!      baselines (Recall = K/M, Precision = N_pos/M, DCG = (N_pos/M)*IDCG(K); > 3x random =
+//!      strong signal; MRR > 0.50 strong top-2 surfacing, > 0.20 moderate top-5, <= 0.20 weak).
+//!    - Stratified by User Tier (0=Power, 1=Mid, 2=Light) and Movie Tier (0=Head, 1=Torso,
+//!      2=Tail). Movie-tier metrics are masked to Null for users with 0 held-out positives in
+//!      that tier so users lacking tail/torso ground truth do not dilute tier averages.
+//!    - Note on effective sample size (`n_samples_movie_tier_*`): Because Tail (Tier 2) positives
+//!      are sparse, `n_samples_movie_tier_2` is much smaller than `n_samples_global` (~18% of
+//!      users on MovieLens 1M), giving wider confidence intervals on tail accuracy than global.
 //!
 //! 3. COVERAGE, GINI, SHANNON ENTROPY & LORENZ CURVE (`coverage.json`, `coverage_plots/`)
 //!    - Catalog coverage (global, per movie/user tier, and cross-tier), unbiased Gini [0, 1]
-//!      (n/(n-1) scaled over full catalog including 0-count items; > 0.90 echo chamber,
-//!      0.45-0.90 healthy balance, < 0.45 very uniform), normalized Shannon entropy [0, 1],
-//!      Effective Catalog Size exp(H), sample-size-equalized user-tier Gini, and Lorenz shares
-//!      (bottom-80% < 5% dead tail / > 15% strong tail; top-10% > 75% head-heavy).
+//!      (n/(n-1) scaled over the full catalog including 0-count items; > 0.90 echo chamber,
+//!      0.45-0.90 healthy balance, < 0.45 very uniform), normalized Shannon entropy H / ln(n)
+//!      in [0, 1], and Effective Catalog Size exp(H) (equivalent number of equally-exposed items).
+//!    - Exact 100-point linear interpolation of the Lorenz curve (0.01..=1.00 anchored at (0, 0)),
+//!      with `bottom_80_share = lorenz_100[79]` (< 5% dead tail / > 15% strong tail) and
+//!      `top_10_share = 1.0 - lorenz_100[89]` (> 75% head-heavy).
+//!    - Sample-size-equalized user-tier Gini: Raw Gini depends strongly on cohort size (smaller
+//!      user groups generate fewer total impressions and therefore mechanically more 0-count
+//!      catalog items, inflating Gini). Downsampling tiers 0/1/2 deterministically to the
+//!      smallest tier's user count removes that sample-size confound for fair cross-tier comparison.
 //!
 //! 4. POPULARITY BIAS & LOG-POPULARITY AMPLIFICATION (`popularity_bias.json`)
-//!    - Raw delta (`rec_mean_pop - hist_mean_pop`) and log2(1 + pos_train_count) amplification
-//!      ratio (`retrieved_log_pop / ground_truth_log_pop`: > 1.15x high bias, 0.85-1.15x neutral,
-//!      0.55-0.85x Log-Q tail exploration, < 0.55x aggressive suppression).
+//!    - Raw popularity delta (`rec_mean_pop - hist_mean_pop`) and log2(1 + pos_train_count)
+//!      amplification ratio (`retrieved_log_pop / ground_truth_log_pop`: > 1.15x high bias,
+//!      0.85-1.15x neutral, 0.55-0.85x Log-Q tail exploration, < 0.55x aggressive suppression).
+//!    - Reported globally AND stratified by `user_tier` (0=Power, 1=Mid, 2=Light) to catch
+//!      "Power User Penalty" (when a model ignores rich histories and defaults to blockbusters).
 //!
 //! 5. INTER-LIST & INTRA-LIST DIVERSITY (`diversity_metrics.json`)
-//!    - Inter-List Diversity (1 - Mean Pairwise Jaccard) benchmarked against analytical random
-//!      Jaccard floor K/(2M - K) (`jaccard_multiplier_vs_random`: < 4x hyper-personalized,
-//!      4-15x moderate, >= 15x homogenized).
-//!    - Intra-List Diversity (mean pairwise cosine distance within slate) benchmarked against
-//!      200 deterministic Monte Carlo random slates (`ild_diversity_ratio`: < 0.20 extreme
-//!      clustering, 0.20-0.50 focused, >= 0.50 broad).
+//!    - Inter-List Diversity (IUD = 1 - Mean Pairwise Jaccard) benchmarked against the exact
+//!      analytical random Jaccard floor K / (2M - K) (`jaccard_multiplier_vs_random`: < 4x
+//!      hyper-personalized, 4-15x moderate, >= 15x homogenized).
+//!    - Intra-List Diversity (ILD = mean pairwise cosine distance within a user's slate)
+//!      benchmarked against 200 deterministic Monte Carlo random slates (`ild_diversity_ratio`:
+//!      < 0.20 extreme clustering, 0.20-0.50 focused, >= 0.50 broad). With 200 random slates,
+//!      Monte Carlo baseline standard error is small (~0.001-0.002 on unit embeddings).
+//!    - Both IUD and ILD (plus ratios/multipliers) are reported globally AND per `user_tier`.
 //!
-//! 6. RETRIEVAL HUBNESS & STAGE-2 CONTEXTUAL HUBNESS
-//!    - Retrieval N_k skewness (> 5.0 with centroid r > 0.50 = universal attractors), max N_k,
-//!      and Stage-2 GATv2 anisotropy (> 0.90 severe oversmoothing, <= 0.70 healthy expressivity).
+//! 6. RETRIEVAL HUBNESS & STAGE-2 CONTEXTUAL HUBNESS (`embedding_hubness.json`, `contextual_hubness_k_<K>.json`)
+//!    - Retrieval hubness: k-occurrence distribution N_k across the full catalog using population
+//!      skewness (`bias=True`, matching `scipy.stats.skew`), max N_k, item-to-user-centroid
+//!      Pearson r (skewness > 5.0 with centroid r > 0.50 = universal geometric attractors),
+//!      and per-`user_tier` mean hub exposure (`mean_nk`).
+//!    - Stage-2 contextual hubness separates two distinct cosine-similarity diagnostics:
+//!        * `ctx_exposure_mean_anisotropy` (global & per `user_tier`): mean cosine similarity
+//!          between each user's contextual GATv2 vector and its top-K contextual candidate
+//!          vectors (> 0.90 severe oversmoothing, 0.70-0.90 moderate, <= 0.70 healthy expressivity).
+//!        * `ctx_hubness_mean_sim` & `ctx_hubness_centroid_corr`: item-level contextual cosine
+//!          similarity to the global user centroid and its correlation with item N_k.
 //!
 //! 7. HYPERSPHERE GEOMETRY (`hypersphere_geometry.json`)
-//!    - Wang & Isola Log-Uniformity (t=2.0; lower/more negative = better spread), positive-pair
-//!      Alignment E[||u - m||^2] (0.70-1.65 healthy multi-interest, > 1.65 weak, < 0.70 overfit),
-//!      and intrinsic k=20 movie k-NN hubness (skewness > 2.0 hub dominance, anti-hub % orphans).
+//!    - Computed for both TwoTower (Stage 1) and GATv2 (Stage 2, when active) on S^(d-1):
+//!        * Wang & Isola Log-Uniformity (t = 2.0; lower/more negative = better spherical spread).
+//!        * Positive-pair Alignment E[||u - m||_2^2] in [0, 4] (0.70-1.65 healthy multi-interest,
+//!          > 1.65 weak alignment, < 0.70 potential overfitting/collapse).
+//!        * Intrinsic k=20 movie k-NN hubness: population skewness (`bias=True`, > 2.0 hub
+//!          dominance), anti-hub percentage (N_20 == 0 orphans), and max hub count.
 //!
-//! 8. SPHERICAL FIDELITY & CROSS-MODALITY GEOMETRY
-//!    - GATv2 Mean Resultant Length R_bar (>= 0.90 stable, 0.75-0.90 contextual adaptation,
-//!      < 0.75 polysemous), vMF kappa, geodesic angles, Modality Centroid Gap ||u_bar - m_bar||_2,
-//!      and Mean User->Top1/Top15 Cosine Similarity.
+//! 8. SPHERICAL FIDELITY & CROSS-MODALITY GEOMETRY (`twotower_embedding_diagnostics.json`, `gatv2_spherical_fidelity.json`)
+//!    - `twotower_embedding_diagnostics.json` is emitted unconditionally (even in multi-stage
+//!      runs) so Stage-1 vs. Stage-2 geometry changes are directly comparable.
+//!    - GATv2 spherical fidelity aggregates ALL contextual `(entity_id, embedding)` occurrences
+//!      emitted across Stage-2 `RankerResponse` batches (for both users and movies):
+//!        * Mean Resultant Length R_bar (mean & P10; >= 0.90 directionally stable, 0.75-0.90
+//!          contextual adaptation, < 0.75 polysemous; `pct_high_fidelity_r_ge_090` &
+//!          `pct_context_polysemous_r_lt_070`), Banerjee et al. (2005) vMF kappa (median),
+//!          and geodesic angle stats (mean, P90, robust MAD).
+//!    - Cross-modality geometry: Modality Centroid Gap ||u_bar - m_bar||_2 and Mean User->Top1
+//!      / Top15 Movie Cosine Similarity.
 //!
-//! 9. RANK AGREEMENT, CHURN & STAGE-3 RERANKER DIAGNOSTICS
-//!    - Stage-1->2 and Stage-2->3 Overlap@K, Spearman rho, Stage-3 latency, cold-start fallback
-//!      rate, and Reranked-Only NDCG/MRR deltas + Net Win Rate.
+//! 9. RANK AGREEMENT, CHURN & STAGE-3 RERANKER DIAGNOSTICS (`rank_agreement_k_*.json`, `reranker_diagnostics.json`)
+//!    - Stage-1->2 and Stage-2->3 slate Overlap@K and Spearman rank correlation rho on surviving items.
+//!    - Stage-3 subsampling uses deterministic proportional tier-stratified prefix subsampling
+//!      (largest-remainder quotas matching the full cohort's user-tier ratios so global `@K`
+//!      estimates remain unbiased, unlike equal N/3 sampling which overweights Power users).
+//!      Prefix nesting guarantees that a 250-user cap is an exact subset of a 1,000-user cap,
+//!      preserving exact user pairing when comparing checkpoints run at different caps.
+//!    - Default Stage-3 caps by `quantize_mode`: `smoothquant_w8a8` (or unrecognized mode) ->
+//!      250 warm / 150 CS; `fp32` -> 1,000 / 400; `awq_w4a16` -> all / 1,000 (overridable via
+//!      `PTA_RERANKER_*`). Reports latency (ms/query), cold-start fallback rate, Reranked-Only
+//!      NDCG/MRR deltas, and query-level Win / Loss / Tie / Net-Win rates.
 //!
 //! 10. COLD-START ITEM & USER SIMULATIONS (`stratified_metrics_cold_start_*.json`)
-//!    - OOV=0 phantom movies (>= 85% Recall@100 retention = resilient) and OOV=0 zero-history
-//!      users (>= 65% retention = strong demographic generalization).
+//!     - OOV=0 phantom movies (~501 tier-stratified movies with >= 5 test positives evaluated
+//!       against all warm users at @100/@20 and proportionally capped users at @5; >= 85%
+//!       Recall@100 retention = resilient).
+//!     - OOV=0 zero-history users (up to 167/tier with >= 5 test positives; Stage 3 asserts
+//!       instant Stage-2 fallback `reranked_indicator == 0`; >= 65% retention = strong
+//!       demographic generalization). Note: Light users (Tier 2) rarely have >= 5 held-out
+//!       test positives, so `n_samples_user_tier_2` in cold-start users is typically small.
+//!
+//! ----------------------------------------------------------------------------
+//! 11. STATISTICAL POWER, SAMPLE SIZES & INTERPRETING DIFFERENCES
+//! ----------------------------------------------------------------------------
+//! When comparing two model versions (via `compare_post_training_analysis.rs` on exported
+//! Parquet tables) or reading Stage-3 / cold-start lift numbers, keep these principles in mind:
+//!
+//! A. What H_0, p-Value, Test Size, T-Tests, Statistical Power & MDE Mean:
+//!    - H_0 (Null Hypothesis):
+//!      The baseline claim in the form "parameter = hypothesized value" (e.g., delta = 0
+//!      between Model B and Model A) -- analogous to the presumption of innocence before
+//!      presentation of evidence.
+//!    - p-Value:
+//!      The probability of observing a test statistic at least as extreme as the observed
+//!      result assuming H_0 is true. Equivalently, the smallest significance level `alpha`
+//!      at which we would reject H_0:
+//!
+//!        0 <---- [ REJECT H0 ] ------------|------------ [ FAIL TO REJECT H0 ] ----> 1
+//!                p-value <= alpha          ^              p-value > alpha
+//!                                    alpha (e.g. 0.05; 
+//!                                    test size <= alpha)
+//!
+//!      Caveat: A large p-value is NOT strong evidence in favor of H_0 (hence "fail to
+//!      reject", not "accept"). A large p-value can occur for two reasons:
+//!        (i)  H_0 is true, OR
+//!        (ii) H_0 is false, but the test has low power (too small N or noisy metric).
+//!    - Significance Level (alpha), Test Size & Sample Size (N):
+//!      The significance level `alpha` (conventionally 0.05) is the chosen upper bound on
+//!      the Type I error rate (false positive, FP) -- i.e., falsely rejecting a true H_0.
+//!      Formally, the *size* of a test is its actual maximum Type I error probability under
+//!      H_0 (a valid level-alpha test satisfies size <= alpha). For an exact continuous
+//!      test like a paired t-test under its assumptions, size == alpha; for discrete tests
+//!      (e.g., sign/Wilcoxon tests with ties) or conservative FWER corrections, actual size
+//!      can be strictly less than alpha.
+//!    - Sample size `N` is the number of paired observational units in the test
+//!      (evaluated users for user-level metrics like NDCG/MRR/diversity, or catalog
+//!      movies for item-level metrics like exposure frequency and item hubness):
+//!      * `alpha` caps the false-positive rate, while larger `N` increases statistical power.
+//!    - T-Test Rejection Rules (where `t_{p, df} > 0` is the upper-tail critical value
+//!      with `df = N - 1` degrees of freedom):
+//!        * Lower-tail (left-sided) test:  reject H_0 if t <= -t_{alpha, df}
+//!        * Upper-tail (right-sided) test: reject H_0 if t >=  t_{alpha, df}
+//!        * Two-tailed test (default):     reject H_0 if |t| >= t_{alpha/2, df}
+//!          (equivalently, t <= -t_{alpha/2, df} or t >= t_{alpha/2, df})
+//!
+//!      Two-tailed t-statistic scale (under H_0, df = N - 1):
+//!        -inf <--[ REJECT ]-------|--------[ FAIL TO REJECT H0 ]--------|-------[ REJECT ]--> +inf
+//!                          -t_{alpha/2,df}           0           +t_{alpha/2,df}
+//!           area = alpha/2                   area = 1 - alpha                   area = alpha/2
+//!           CDF <= alpha/2                                                      CDF >= 1 - alpha/2
+//!
+//!        (total H_0 probability in both rejection tails = test size <= alpha)
+//!        Note: observed t = mean_delta / (s_d / sqrt(N)), so larger N scales |t| up by
+//!              sqrt(N) and tightens t_{a/2, df} slightly toward z_{a/2} (= 1.96).
+//!    - Statistical Power (1 - beta, conventionally targeted at 80% at two-sided alpha = 0.05):
+//!      The probability of detecting a true effect (improvement or regression) when one
+//!      actually exists -- formally, P(reject H_0 | H_1 is true), where `beta` is the
+//!      Type II error rate (false-negative probability, FN). Power depends on the test &
+//!      significance level `alpha`, sample size `N`, and effect size relative to noise:
+//!
+//!      Null (H_0: delta = 0) vs. Alternative (H_1: true delta > 0), upper-tail view:
+//!
+//!                     H0 (delta = 0)          H1 (true delta > 0)
+//!                     .---.                   .---.
+//!                   .'     '.               .'     '.
+//!                  /         '.     |     .'         \
+//!                 /            '-.  |  .-'            \
+//!            ____/________________.'|'.________________\____
+//!                                   ^
+//!                        critical cutoff (alpha)
+//!                                   |<-- test size (<= alpha, FP under H_0)
+//!                      <--- beta -->|    (FN under H_1, left of cutoff)
+//!                                   |<----- power (1 - beta) -----> (TP under H_1)
+//!
+//!      How each lever moves this picture:
+//!        * Larger N (more users)  -> SE = s_d / sqrt(N) shrinks -> curves narrow and
+//!                                    separate in t-units -> beta drops, power rises,
+//!                                    and MDE shrinks as 1 / sqrt(N).
+//!        * Smaller N              -> wider curves, more overlap -> high beta (low power).
+//!        * Larger alpha (e.g. .10)-> cutoff shifts LEFT -> higher power, higher FP (size).
+//!        * Larger true delta      -> H_1 shifts RIGHT -> less overlap -> higher power.
+//!    - Minimum Detectable Effect (MDE):
+//!      The smallest true delta a test can reliably detect at 80% power. For a paired
+//!      two-sided t-test on N users with per-user delta std `s_d` (normal approximation;
+//!      for N < 30, replace z with t_{df=N-1}):
+//!        MDE ~= (z_{0.975} + z_{0.80}) * s_d / sqrt(N) ~= 2.80 * s_d / sqrt(N)
+//!      Equivalently, minimum detectable paired standardized effect size is:
+//!        Cohen's d_z = |mean_delta| / s_d >= 2.80 / sqrt(N)
+//!    - "Not statistically significant" (p >= 0.05) on a small cohort does NOT prove zero
+//!      effect -- it often means the true lift is smaller than the cohort's MDE. Conversely,
+//!      at very large N, tiny practically meaningless deltas can still reach p < 0.01; always
+//!      weigh both statistical significance AND practical/business effect size.
+//!
+//! B. Why Paired Per-User Tests Matter (Parquet Exports):
+//!    - Exporting per-user metrics lets `compare_post_training_analysis.rs` compute paired
+//!      differences d_u = metric_B(u) - metric_A(u) on the exact same users.
+//!    - Because two models share user-level difficulty variance (positive correlation rho > 0),
+//!      Var(d) = Var(A) + Var(B) - 2*rho*sd(A)*sd(B) is typically much smaller than an unpaired
+//!      two-sample comparison, substantially increasing power without adding more users.
+//!
+//! C. Typical Power & MDE Benchmarks Across Cohorts (two-sided alpha = 0.05, 80% power):
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Cohort / Slice                 | Typ. N | Min d_z    | Practical Interpretation               |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Warm Stage 1 & 2 (@100, @20)   | ~5,096 | >= 0.039   | Very high power; detects ~0.002-0.004  |
+//!    |   - Individual user tiers      | 960-3k | >= 0.05-09 | NDCG@20 deltas reliably; tier slices   |
+//!    |   - Tail movie tier (masked)   |   ~905 | >= 0.093   | are also well-powered.                 |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Stage 3 (`fp32` / override)    |  1,000 | >= 0.089   | Good global & mid-tier power; cuts MDE |
+//!    |                                |        |            | by 2x vs N=250.                        |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Cold-Start Users (@100/@20/@5) |   ~348 | >= 0.150   | Good global & Power/Mid-tier power     |
+//!    |   - Light user tier (Tier 2)   |    ~14 | >= 0.75+   | (n~167/tier); Light tier is purely     |
+//!    |                                |        |            | directional/exploratory only.          |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Stage 3 Warm (`smoothquant`)   |    250 | >= 0.177   | Powered for medium-to-large global     |
+//!    |   - Power / Light / Tail slice |  45-55 | >= 0.38-42 | lifts (~0.015-0.025 NDCG@5); small     |
+//!    |                                |        |            | tier slices are underpowered.          |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    | Stage 3 Cold-Start Movies (@5) |    150 | >= 0.229   | Powered for large global lifts only    |
+//!    |   - Power / Light / Tail slice |  28-35 | >= 0.47-53 | (~0.02-0.03 NDCG@5); tier slices are   |
+//!    |                                |        |            | directional only.                      |
+//!    +--------------------------------+--------+------------+----------------------------------------+
+//!    Tip: If a Stage-3 checkpoint shows a promising but noisy lift at N=250, re-run with
+//!    `PTA_RERANKER_MAX_USERS=1000` (or `all`) to halve the MDE before making a ship decision.
+//!
+//! D. High Tie Rates at `@5` (Win / Loss / Net-Win Effective Sample Size):
+//!    - At top-5 cutoffs, most users (~75-85%) have zero ground-truth hits in both Stage-2 and
+//!      Stage-3 slates, yielding `delta = 0` ties.
+//!    - Non-parametric sign / Wilcoxon tests and Net Win Rate depend primarily on the count of
+//!      discordant (non-tie) users `n_disc = n_wins + n_losses` (e.g., ~40-50 users out of
+//!      250). Always check `n_users_reranked`, `reranked_only_tie_rate_vs_s2`, and Win/Loss
+//!      counts alongside Net Win Rate.
+//!
+//! E. Multiple Comparisons & False Discoveries:
+//!    - This suite reports metrics across up to 6 slates x 4 accuracy metrics x 6 user/movie
+//!      tiers (>100 hypothesis tests if every cell is tested individually). At alpha = 0.05,
+//!      ~5% of truly null cells will appear "significant" by chance alone.
+//!    - Treat global primary-endpoint metrics (e.g., Recall@100, NDCG@20, Reranked-Only NDCG@5)
+//!      as confirmatory tests, and apply multiple-testing correction (Benjamini-Hochberg FDR or
+//!      Holm-Bonferroni, as implemented in `compare_post_training_analysis.rs`) when interpreting
+//!      secondary stratified slices.
 //! ============================================================================
 
 use std::path::PathBuf;
@@ -286,11 +486,14 @@ struct TestHarness {
     ranker_version_num: i64,     // version number for Stage-2 GraphRanker
     reranker_version_num: i64,   // version number for Stage-3 Qwen-Reranker
     analysis_type: AnalysisType, // funnel depth to execute and analyze
-    /// Optional explicit cap on users evaluated through Stage-3 reranker.
+    /// Optional explicit cap on users evaluated through Stage-3 reranker (proportional tier-stratified prefix).
     /// When `None`, a quantize-mode-aware default is chosen from `reranker_metadata.quantize_mode`
-    /// (`"smoothquant_w8a8"` -> 250, `"fp32"` -> 1000, `"awq_w4a16"` -> all users).
+    /// (`"smoothquant_w8a8"` -> 250, `"fp32"` -> 1000, `"awq_w4a16"` -> all users,
+    /// unrecognized mode -> conservative 250).
     reranker_max_users_override: Option<usize>,
     /// Optional explicit cap on users evaluated through Stage-3 reranker for cold-start movie simulation.
+    /// When `None`, defaults by `quantize_mode` (`"smoothquant_w8a8"` / unrecognized -> 150,
+    /// `"fp32"` -> 400, `"awq_w4a16"` -> 1000).
     reranker_cold_start_max_users_override: Option<usize>,
     /// Optional micro-batch size override for Stage-3 reranker calls during analysis.
     /// When `None`, defaults to `reranker_metadata.per_device_eval_batch_size`.
@@ -315,7 +518,8 @@ impl TestHarness {
         // =========================================================================
 
         println!(
-            "\n[SETUP]: Initializing post-training analysis harness (analysis_type={:?}, q_ver={}, r_ver={}, rr_ver={})...",
+            "
+[SETUP]: Initializing post-training analysis harness (analysis_type={:?}, q_ver={}, r_ver={}, rr_ver={})...",
             analysis_type, q_ver, r_ver, rr_ver
         );
         let config_path = get_config_json_uri().to_string();
