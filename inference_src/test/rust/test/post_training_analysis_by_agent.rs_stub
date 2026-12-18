@@ -2,18 +2,35 @@
 //! Post-Training Evaluation & Diagnostic Suite (`post_training_analysis_by_agent.rs`)
 //! ============================================================================
 //!
-//! # Usage
-//! # Fast hermetic unit tests (debug cache, matches verify_eval_suite.sh)
-//! cd inference_src
-//! cargo test -p inference_engine --test post_training_analysis_by_agent unit_tests -- --nocapture
+//! USAGE (run from `inference_src/`):
 //!
-//! # Full real-data post-training analysis (release mode; caches in inference_src/target/release)
-//! cd inference_src
-//! cargo test -p inference_engine --release --test post_training_analysis_by_agent -- --ignored --nocapture --test-threads=1
+//!   1. Full real-data production analysis (default versions/stage from `TestHarness::new()`):
+//!        cd inference_src
+//!        cargo test -p inference_engine --release --test post_training_analysis_by_agent \
+//!          post_training_analysis::test_analysis -- --exact --nocapture
 //!
-//! # List or run a single ignored real-data entrypoint
-//! cargo test -p inference_engine --test post_training_analysis_by_agent -- --list --ignored
-//! cargo test -p inference_engine --release --test post_training_analysis_by_agent <test_fn_name> -- --exact --ignored --nocapture
+//!   2. Full real-data analysis with CLI version/stage overrides (zero edits, zero recompile):
+//!        cd inference_src
+//!        PTA_Q_VER=2 PTA_R_VER=4 PTA_RR_VER=1 PTA_STAGE=s12 \
+//!          cargo test -p inference_engine --release --test post_training_analysis_by_agent \
+//!          post_training_analysis::test_analysis -- --exact --nocapture
+//!
+//!      Supported env vars:
+//!        - `PTA_Q_VER`                         (i64, default: 1)
+//!        - `PTA_R_VER`                         (i64, default: 3)
+//!        - `PTA_RR_VER`                        (i64, default: 1)
+//!        - `PTA_STAGE`                         (Stage1|s1|1, Stage1Stage2|s12|2, Stage1Stage2Stage3|s123|3; default: Stage1Stage2Stage3)
+//!        - `PTA_RERANKER_MAX_USERS`            (usize or "none", default: none)
+//!        - `PTA_RERANKER_COLD_START_MAX_USERS` (usize or "none", default: none)
+//!        - `PTA_RERANKER_BATCH_SIZE`           (usize or "none", default: none)
+//!
+//!   3. Fast hermetic synthetic unit tests only (no TFS/Triton servers required):
+//!        cd inference_src
+//!        cargo test -p inference_engine --test post_training_analysis_by_agent unit_tests -- --nocapture
+//!
+//!   4. Both together:
+//!        cd inference_src
+//!        cargo test -p inference_engine --release --test post_training_analysis_by_agent -- --nocapture
 //!
 //! ============================================================================
 //!
@@ -27,8 +44,7 @@
 //!     metric suite.
 //!   - Pure offline metric calculators accept a decoupled pure-data context (DataFrames +
 //!     catalog embeddings, zero gRPC clients), enabling fast synthetic unit tests
-//!     without running TFS/Triton servers:
-//!         `cargo test --test post_training_analysis_by_agent unit_tests`
+//!     without running TFS/Triton servers.
 //!   - Per-user and per-item Parquet tables are exported alongside JSON summaries
 //!     so `compare_post_training_analysis.rs` can run paired statistical significance
 //!     tests across model versions.
@@ -129,24 +145,9 @@
 //!    - OOV=0 phantom movies (>= 85% Recall@100 retention = resilient) and OOV=0 zero-history
 //!      users (>= 65% retention = strong demographic generalization).
 //! ============================================================================
-//!
-//!  USAGE:
-//!    Full TestHarness run only:
-//!        cargo test --release --test post_training_analysis_by_agent post_training_analysis::test_analysis -- --exact --nocapture
-//!        uses the q_ver, r_ver, rr_ver, analysis_type, and Stage-3 override settings at the
-//!        top of TestHarness::new() and writes to bin/post_training_analysis_<suffix>/
-//!        and bin/parquet_metrics_<suffix>/
-//!
-//!    Fast synthetic unit tests only (no TFS/Triton servers required):
-//!        cargo test --test post_training_analysis_by_agent unit_tests -- --nocapture
-//!
-//!     Both together:
-//!         cargo test --release --test post_training_analysis_by_agent -- --nocapture
-//!
-//! =============================================================================
 
 use std::path::PathBuf;
-use std::{fs, io};
+use std::{env, fs, io};
 
 use polars::prelude::{LazyFrame, PolarsResult};
 use serde::{Deserialize, Serialize};
@@ -187,12 +188,65 @@ impl AnalysisType {
         }
     }
 
+    fn parse_cli(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stage1" | "s1" | "1" => Ok(AnalysisType::Stage1),
+            "stage1stage2" | "stage1_stage2" | "s12" | "12" | "2" => {
+                Ok(AnalysisType::Stage1Stage2)
+            }
+            "stage1stage2stage3" | "stage1_stage2_stage3" | "s123" | "123" | "3" => {
+                Ok(AnalysisType::Stage1Stage2Stage3)
+            }
+            other => Err(format!(
+                "Invalid PTA_STAGE='{}'; expected Stage1|s1|1, Stage1Stage2|s12|2, or Stage1Stage2Stage3|s123|3",
+                other
+            )),
+        }
+    }
+
     fn includes_stage2(&self) -> bool {
         matches!(self, AnalysisType::Stage1Stage2 | AnalysisType::Stage1Stage2Stage3)
     }
 
     fn includes_stage3(&self) -> bool {
         matches!(self, AnalysisType::Stage1Stage2Stage3)
+    }
+}
+
+fn parse_env_i64(var: &str, default: i64) -> i64 {
+    match env::var(var) {
+        Ok(val) if !val.trim().is_empty() => val
+            .trim()
+            .parse::<i64>()
+            .unwrap_or_else(|e| panic!("Invalid {}='{}': {}", var, val, e)),
+        _ => default,
+    }
+}
+
+fn parse_env_opt_usize(var: &str, default: Option<usize>) -> Option<usize> {
+    match env::var(var) {
+        Ok(val) if !val.trim().is_empty() => {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("all") {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<usize>()
+                        .unwrap_or_else(|e| panic!("Invalid {}='{}': {}", var, val, e)),
+                )
+            }
+        }
+        _ => default,
+    }
+}
+
+fn parse_env_stage(var: &str, default: AnalysisType) -> AnalysisType {
+    match env::var(var) {
+        Ok(val) if !val.trim().is_empty() => {
+            AnalysisType::parse_cli(&val).unwrap_or_else(|msg| panic!("{}", msg))
+        }
+        _ => default,
     }
 }
 
@@ -246,15 +300,18 @@ struct TestHarness {
 impl TestHarness {
     async fn new() -> Self {
         // =========================================================================
-        // EDIT HERE AS NEEDED
+        // DEFAULTS (override at runtime via PTA_* env vars; see Usage header above)
         // =========================================================================
-        let q_ver: i64 = 1; // Stage-1 query/candidate TwoTowerDNN version
-        let r_ver: i64 = 3; // Stage-2 GATv2 graph-ranker version (ignored in Stage1)
-        let rr_ver: i64 = 1; // Stage-3 Qwen2.5 reranker version (ignored unless Stage1Stage2Stage3)
-        let analysis_type = AnalysisType::Stage1Stage2Stage3;
-        let reranker_max_users_override: Option<usize> = None;
-        let reranker_cold_start_max_users_override: Option<usize> = None;
-        let reranker_batch_size_override: Option<usize> = None;
+        let q_ver: i64 = parse_env_i64("PTA_Q_VER", 1); // Stage-1 query/candidate TwoTowerDNN version
+        let r_ver: i64 = parse_env_i64("PTA_R_VER", 3); // Stage-2 GATv2 graph-ranker version (ignored in Stage1)
+        let rr_ver: i64 = parse_env_i64("PTA_RR_VER", 1); // Stage-3 Qwen2.5 reranker version (ignored unless Stage1Stage2Stage3)
+        let analysis_type = parse_env_stage("PTA_STAGE", AnalysisType::Stage1Stage2Stage3);
+        let reranker_max_users_override: Option<usize> =
+            parse_env_opt_usize("PTA_RERANKER_MAX_USERS", None);
+        let reranker_cold_start_max_users_override: Option<usize> =
+            parse_env_opt_usize("PTA_RERANKER_COLD_START_MAX_USERS", None);
+        let reranker_batch_size_override: Option<usize> =
+            parse_env_opt_usize("PTA_RERANKER_BATCH_SIZE", None);
         // =========================================================================
 
         println!(
@@ -357,7 +414,11 @@ impl TestHarness {
 
         let movie_tiers_df = get_movie_tiers_df(&train_history_df, &movies_df);
 
-        let user_parquet = config.user_db_path.to_string_lossy().replace("bin", "parquet");
+        let user_parquet = config
+            .user_db_path
+            .with_extension("parquet")
+            .to_string_lossy()
+            .into_owned();
         let users_df: LazyFrame =
             load_and_concat_parquet(&[&user_parquet]).expect("Error reading users into df");
         let user_tiers_df: LazyFrame = get_user_tiers_df(&train_history_df, &users_df);
@@ -416,7 +477,6 @@ impl Drop for TestHarness {
     }
 }
 
-
 #[cfg(test)]
 mod post_training_analysis {
     use std::cmp::Ordering;
@@ -449,6 +509,13 @@ mod post_training_analysis {
     use inference_engine::user_history::UserHistory;
     use inference_engine::util::get_top_k_desc_diagnostic;
 
-    // TODO: Implement the rest of the post-training evaluation suite and `mod unit_tests`.
+    /// Deterministic production entrypoint for the full real-data post-training analysis.
+    /// Do NOT rename this function or add `#[ignore]`.
+    #[tokio::test]
+    async fn test_analysis() -> Result<(), Box<dyn Error>> {
+        let _harness = TestHarness::new().await;
+        // TODO: Implement the post-training evaluation suite, persist all JSON/Parquet/PNG
+        // artifacts under `bin/`, print the output-directory stdout banner, and add `mod unit_tests`.
+        todo!("Implement post-training evaluation suite")
+    }
 }
-

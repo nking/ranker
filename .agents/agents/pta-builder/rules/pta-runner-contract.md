@@ -1,0 +1,40 @@
+---
+trigger: always_on
+description: "PTA-builder-specific contract for the deterministic production entrypoint, PTA_* CLI env-var overrides, and persisted output-directory stdout banner."
+---
+
+# `pta-builder` Production Runner & CLI Contract
+
+## 1. Deterministic Production Entrypoint (Required)
+- The **sole** real-data integration test entrypoint in `inference_src/test/rust/test/post_training_analysis_by_agent.rs` MUST be `post_training_analysis::test_analysis` inside `mod post_training_analysis`:
+
+  ```rust
+  #[tokio::test(flavor = "multi_thread")]
+  async fn test_analysis() -> Result<(), Box<dyn std::error::Error>> {
+      Ok(())
+  }
+  ```
+  inside `mod post_training_analysis`.
+- Use `flavor = "multi_thread"` so Polars `.collect()` never panics on Tokio's default `current_thread` runtime.
+- Do **NOT** rename `test_analysis`, split it into multiple top-level integration tests, or mark it `#[ignore]`.
+- All fast hermetic synthetic tests MUST live inside `mod unit_tests` (`post_training_analysis::unit_tests::*`).
+- This contract is mechanically enforced by `verify_eval_suite.sh`.
+
+## 2. CLI Environment-Variable Overrides (`PTA_*`)
+- Preserve the runtime environment-variable overrides in `TestHarness::new()` so new checkpoints and funnel depths can be evaluated from the command line without editing or recompiling the Rust file:
+  - `PTA_Q_VER` (`i64`, default `1`)
+  - `PTA_R_VER` (`i64`, default `3`)
+  - `PTA_RR_VER` (`i64`, default `1`)
+  - `PTA_STAGE` (`Stage1|s1|1`, `Stage1Stage2|s12|2`, `Stage1Stage2Stage3|s123|3`; default `Stage1Stage2Stage3`)
+  - `PTA_RERANKER_MAX_USERS` (`usize` or `"none"`/`"all"`, default `None`)
+  - `PTA_RERANKER_COLD_START_MAX_USERS` (`usize` or `"none"`/`"all"`, default `None`)
+  - `PTA_RERANKER_BATCH_SIZE` (`usize` or `"none"`/`"all"`, default `None`)
+- Fail fast with an actionable panic message on malformed `PTA_*` values rather than silently falling back to defaults.
+- Cover `AnalysisType::parse_cli` (valid aliases, case-insensitivity, and invalid input error) with pure unit tests in `mod unit_tests` (do not mutate global process env vars across parallel tests).
+
+## 3. Persisted Output Location Stdout Banner (Required)
+- At the end of `post_training_analysis::test_analysis` (immediately after `write_master_summary_rollups(...)` succeeds), print a concise completion banner to `stdout` (`println!`) so the user can immediately locate persisted artifacts on disk.
+- The banner MUST display both resolved paths (using `std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.to_path_buf())` so absolute paths appear when directories exist):
+  - Summary JSON & diagnostic PNG directory (`summary_dir`, e.g., `bin/post_training_analysis_<suffix>/`)
+  - Parquet metrics directory (`parquet_dir`, e.g., `bin/parquet_metrics_<suffix>/`)
+- Implement banner formatting via a pure helper (e.g., `format_output_location_banner(summary_dir: &Path, parquet_dir: &Path) -> String`) and cover it with a fast unit test asserting both paths appear in the formatted output.

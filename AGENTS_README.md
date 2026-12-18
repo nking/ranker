@@ -9,9 +9,9 @@ Overview of antigravity project files:
     AGENTS.md:  
         universal repo-wide invariants shared by every agent (architecture, determinism, DbC, testing bar)
     .agents/agents/*/agent.md
-        auto-discoverdd by antigravity for each session
+        auto-discovered by antigravity for each session
     .agents/agents/<role>/agent.md
-        specialized agent roles.  This is where future agetn tasks are defined too.
+        specialized agent roles.  This is where future agent tasks are defined too.
     .agents/rules/ and .agents/skills/
         are usable by all agents who import them via //-prefixed repo-root paths
 
@@ -46,15 +46,16 @@ Overview of antigravity project files:
 │       ├── pta-builder/
 │       │   ├── agent.md                               # Binds shared (//) + private (relative) customizations
 │       │   ├── rules/
-│       │   │   └── pta-write-scope.md                 # Strict write-scope & clean-room boundary
+│       │   │   ├── pta-write-scope.md                 # Strict write-scope, clean-room & idempotent re-run rule
+│       │   │   └── pta-runner-contract.md             # Deterministic test_analysis entrypoint, PTA_* CLI & banner
 │       │   └── skills/
 │       │       ├── rust-eval-verification/
 │       │       │   ├── SKILL.md
-│       │       │   └── scripts/verify_eval_suite.sh   # Stale cleanup + write-scope + cargo tests
+│       │       │   └── scripts/verify_eval_suite.sh   # Stale cleanup + write-scope + entrypoint + cargo tests
 │       │       └── python-parity-audit/
 │       │           └── SKILL.md
 │       └── test-auditor/
-│           └── agent.md                               # Read-only Google-testing & math/schema reviewer
+│           └── agent.md                               # General read-only adversarial code & test reviewer
 └── inference_src/
     └── test/rust/test/
         └── post_training_analysis_by_agent.rs         # Generated target file

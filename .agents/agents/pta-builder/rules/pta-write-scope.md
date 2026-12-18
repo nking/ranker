@@ -14,7 +14,7 @@ description: "Strict write-scope, clean-room read-exclusion, and idempotent re-r
 - Before writing code, inspect `inference_src/test/rust/test/post_training_analysis_by_agent.rs` to determine whether it is an unimplemented stub or an existing implementation.
 - **Fresh stub:** Execute Slices 1–4 sequentially as specified in `antigravity_prompts/post_training_analysis.md`, running `rust-eval-verification` after each slice and delegating the full cold audit to `test-auditor` in Slice 4.
 - **Existing implementation (idempotent re-run):**
-  - Perform a gap audit of the existing file against `antigravity_prompts/post_training_analysis.md` and every active rule in `.agents/rules/`.
+  - Perform a gap audit of the existing file against `antigravity_prompts/post_training_analysis.md` and every active rule in `.agents/rules/` and `.agents/agents/pta-builder/rules/`.
   - Preserve all already-compliant code, helpers, and passing unit tests verbatim—do **NOT** rewrite, refactor, or reformat working slices.
   - Apply only the minimal surgical edit needed to satisfy missing or newly added requirements, plus focused unit tests for any new behavior.
   - Skip redundant verification runs for untouched slices; run `rust-eval-verification` once after applying the delta, and delegate a delta-scoped cold audit to `test-auditor`.
