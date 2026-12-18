@@ -12,10 +12,10 @@ description: "Audits feature parity between reference/retrieval_post_training_an
    - Data shifts (`P(X)`, `P(Y|X)`, `P(Y)`, `P(X|Y=1)`, 1D EMDs, catalog->train EMD, 4-shift taxonomy)
    - Stratified accuracy (`Recall`, `Precision`, `NDCG`, `MRR`, random baselines, user tiers, null-masked movie tiers, and MRR top-rank surfacing conclusions `> 0.50` / `> 0.20`)
    - Coverage & Inequality (full/tier/cross-tier coverage, unbiased Gini, normalized Shannon entropy, Effective Catalog Size, 100-pt interpolated Lorenz JSON + PNG with `bottom_80_share` / `top_10_share` derived from `lorenz_100`, sample-size-equalized user-tier Gini)
-   - Popularity bias (raw delta + `log2(1 + pos_train_count)` amplification vs held-out test positives)
-   - Diversity (IUD + analytical random Jaccard floor `K/(2M-K)` & multiplier; ILD + 200-slate deterministic Monte Carlo baseline & ratio)
-   - Retrieval & Stage-2 contextual hubness (`f64` centroid, anisotropy, oversmoothing alerts)
-   - Hypersphere geometry (Wang & Isola log-uniformity `t=2.0`, positive-pair alignment, intrinsic `k=20` movie hubness/anti-hubs for TwoTower & GATv2)
+   - Popularity bias (raw delta + `log2(1 + pos_train_count)` amplification vs held-out test positives, both globally AND per `user_tier_{0,1,2}`)
+   - Diversity (IUD + analytical random Jaccard floor `K/(2M-K)` & multiplier; ILD + 200-slate deterministic Monte Carlo baseline & ratio, both globally AND per `user_tier_{0,1,2}`)
+   - Retrieval & Stage-2 contextual hubness (`f64` centroid, population skewness `bias=True`, per-`user_tier` `mean_nk`, user-to-top-K contextual anisotropy global + per-`user_tier` vs item-level `ctx_hubness_mean_sim`, oversmoothing alerts)
+   - Hypersphere geometry & spherical fidelity (Wang & Isola log-uniformity `t=2.0`, positive-pair alignment, intrinsic `k=20` movie hubness/anti-hubs with `bias=True` skewness for TwoTower & GATv2; all-context multi-occurrence GATv2 user & movie spherical fidelity with P10 R_bar & median vMF kappa; unconditional `twotower_embedding_diagnostics.json`)
    - Embedding projections (8 PNG plots per active modality—`tower_embed_*` always plus `gatv2_embed_*` when Stage 2 is active—with hoisted t-SNE affinity buffers, edge-weighted UMAP negative sampling, and `Top1 Sim` + `Gap` in joint titles)
-   - Stage-3 reranker diagnostics (with `ranker_metadata.top_k == reranker_metadata.num_candidates` DbC guard), rank agreement/churn, cold-start movie & user simulations, cross-metric analysis, and master summary rollups matching `compare_summary_dirs` nesting
+   - Stage-3 reranker diagnostics (proportional tier-stratified prefix subsampling + conservative unknown-`quantize_mode` fallback + `ranker_metadata.top_k == reranker_metadata.num_candidates` DbC guard), rank agreement/churn, cold-start movie & user simulations (`<slate>_cold_start_*` keys), full cross-metric analysis, and complete `summary_metrics.json` / `summary_conclusions.json` master rollups matching `comparison-schema-contract.md` and `compare_summary_dirs` nesting
 4. Output a concise Markdown parity matrix showing `Feature | Rust Function | Unit Tested | Compare Schema Match`.

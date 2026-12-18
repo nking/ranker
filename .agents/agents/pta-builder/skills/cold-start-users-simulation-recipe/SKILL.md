@@ -22,4 +22,4 @@ description: "Step-by-step recipe for simulating cold-start users (users with ze
 5. **Remap Ground Truth & User Tiers for Scoring:**
    - Append `(new_user_id, inherited user_tier)` rows to `user_tiers_df`.
    - Left-join `pos_test_df` with `(original_user_id -> new_user_id)` and coalesce `user_id` to `new_user_id`.
-   - Evaluate all active stages and write `stratified_metrics_cold_start_users.json`.
+   - Evaluate all active stages and write `stratified_metrics_cold_start_users.json` using `<slate>_cold_start_users` keys (including `retrieval_ann_<eval_top_k>_cold_start_users`, `ranker_<eval_top_k>_cold_start_users`, and `reranker_<eval_top_k>_cold_start_users` when Stage 3 is active).

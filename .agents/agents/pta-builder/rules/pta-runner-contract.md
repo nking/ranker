@@ -42,3 +42,14 @@ description: "PTA-builder-specific contract for the deterministic production ent
 ## 4. Multi-Modality Plotting & Stage-3 Cutoff Invariants
 - Render the full 8-PNG embedding diagnostic suite for every active representation space (`tower_embed_*` unconditionally, plus `gatv2_embed_*` whenever Stage 2 is active)—do not skip `tower_embed_*` in multi-stage runs.
 - Whenever Stage 3 is active (warm or cold-start cohorts), explicitly assert `ranker_metadata.top_k == reranker_metadata.num_candidates` before invoking Stage 3 micro-batches.
+
+## 5. Stage-3 Quantize-Mode Caps & Proportional Subsampling Guardrails
+- Resolve default Stage-3 user caps from `reranker_metadata.quantize_mode` using a conservative fail-safe default for unrecognized modes:
+  - `"smoothquant_w8a8"` -> `Some(250)` warm / `Some(150)` cold-start movies
+  - `"fp32"` -> `Some(1000)` warm / `Some(400)` cold-start movies
+  - `"awq_w4a16"` -> `None` (all warm users) / `Some(1000)` cold-start movies
+  - Any other/unrecognized mode string -> conservative `Some(250)` warm / `Some(150)` cold-start movies (never silently fall through to all ~5,000+ users on CPU serving; users can explicitly pass `PTA_RERANKER_MAX_USERS=all` when desired).
+- Apply the cold-start cap (`reranker_cold_start_max_users_override` or the mode default above) to the Cold-Start Movies Stage-3 evaluation as well.
+- Cover proportional tier-stratified prefix subsampling in `mod unit_tests` with tests asserting:
+  1. Selected tier counts match the input population's tier proportions (within largest-remainder rounding of `<= 1` user per tier), and
+  2. Smaller caps are strict prefixes of larger caps (`sub(10) == sub(25)[..10]`).

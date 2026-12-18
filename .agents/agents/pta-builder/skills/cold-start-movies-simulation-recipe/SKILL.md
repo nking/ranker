@@ -60,9 +60,10 @@ description: "Step-by-step recipe for simulating cold-start movies (items with n
    ```
    - **Stage 1:** Reuse already-computed warm `user_embeddings` with `harness.orchestrator._get_approx_nearest_neighbors(user_ids, timestamps, user_embeddings, &user_history, &new_searcher, num_candidates)`.
    - **Stage 2 (if active):** Run the batched GATv2 ranker against `&new_searcher` using the phantom `new_movie_ids` directly.
-6. **Stage 3 Reranker (if active) — Phantom ID Substitution:**
-   - Because `MovieCatalog` has no title/genres for phantom `new_movie_ids`, temporarily substitute `phantom_id -> original_movie_id` inside each user's 20-item slate **only when `original_movie_id` is not already present in that user's slate** (to avoid duplicates), invoke Stage 3, and map returned `original_movie_id`s back to their `phantom_id` before scoring.
+6. **Stage 3 Reranker (if active) — Proportional User Cap & Phantom ID Substitution:**
+   - Subsample the cold-start Stage-3 evaluation users using the same **proportional** tier-stratified prefix subsampler as warm Stage 3, capped by `reranker_cold_start_max_users_override` or the quantize-mode default (`smoothquant_w8a8` / unknown: `150`, `fp32`: `400`, `awq_w4a16`: `1000`).
+   - Because `MovieCatalog` has no title/genres for phantom `new_movie_ids`, temporarily substitute `phantom_id -> original_movie_id` inside each sampled user's 20-item slate **only when `original_movie_id` is not already present in that user's slate** (to avoid duplicates), invoke Stage 3, and map returned `original_movie_id`s back to their `phantom_id` before scoring.
 7. **Remap Ground Truth & Catalog Tiers for Scoring:**
    - Append `(new_movie_id, inherited movie_tier)` rows to `movie_tiers_df`.
    - Left-join `pos_test_df` with `(original_movie_id -> new_movie_id)` and coalesce `movie_id` to `new_movie_id`.
-   - Evaluate all active stages with `new_catalog_size = new_movies_catalog.len() / embed_len` and write `stratified_metrics_cold_start_movies.json`.
+   - Evaluate all active stages with `new_catalog_size = new_movies_catalog.len() / embed_len` and write `stratified_metrics_cold_start_movies.json` using `<slate>_cold_start_movies` keys (including `retrieval_ann_<eval_top_k>_cold_start_movies`, `ranker_<eval_top_k>_cold_start_movies`, and `reranker_<eval_top_k>_cold_start_movies` when Stage 3 is active).
