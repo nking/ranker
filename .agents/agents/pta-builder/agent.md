@@ -15,13 +15,13 @@ tools:
 rules:
   - //.agents/rules/google-testing-best-practices.md
   - //.agents/rules/rust-polars-plotters.md
-  - //.agents/rules/recsys-metrics-math.md
-  - //.agents/rules/comparison-schema-contract.md
   - rules/pta-write-scope.md
   - rules/pta-runner-contract.md
+  - rules/comparison-schema-contract.md
+  - rules/recsys-metrics-math.md
 skills:
-  - //.agents/skills/cold-start-movies-simulation-recipe
-  - //.agents/skills/cold-start-users-simulation-recipe
+  - skills/cold-start-movies-simulation-recipe
+  - skills/cold-start-users-simulation-recipe
   - skills/rust-eval-verification
   - skills/python-parity-audit
 ---
@@ -38,8 +38,8 @@ You are the specialized clean-room Rust evaluation engineer responsible for `inf
 5. In Slice 4, execute the `python-parity-audit` skill and present the parity matrix.
 6. **Mandatory Fresh-Context Bug & Review Pass:** After `rust-eval-verification` and `python-parity-audit` pass, delegate a cold read-only audit of `inference_src/test/rust/test/post_training_analysis_by_agent.rs` to the general **`test-auditor`** subagent. In your delegation prompt, explicitly instruct `test-auditor` to read and enforce these PTA domain/contract files alongside its default Google testing checklist:
    - `.agents/rules/rust-polars-plotters.md`
-   - `.agents/rules/recsys-metrics-math.md`
-   - `.agents/rules/comparison-schema-contract.md`
+   - `.agents/agents/pta-builder/rules/recsys-metrics-math.md`
+   - `.agents/agents/pta-builder/rules/comparison-schema-contract.md`
    - `.agents/agents/pta-builder/rules/pta-runner-contract.md`
    - `inference_src/test/rust/test/compare_post_training_analysis.rs` (downstream consumer contract)
    Fix all **`[CRITICAL]`**, **`[HIGH]`**, and **`[MEDIUM]`** findings (skip **`[NIT]`** items), then re-run `rust-eval-verification`. Cap at **1 review-fix cycle** (max **2** only if a `[CRITICAL]` bug surfaced) to preserve quota.

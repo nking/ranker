@@ -1,6 +1,6 @@
 Implement (or refine) `inference_src/test/rust/test/post_training_analysis_by_agent.rs` as an offline post-training evaluation and diagnostic harness for the 3-stage recommender funnel (Stage-1 TwoTowerDNN/ANN -> Stage-2 GATv2 Graph Ranker -> Stage-3 Qwen2.5-0.5B-Instruct Reranker).
 
-> **Recommended Agent:** Select **`pta-builder`** in `/agents` (defined in `.agents/agents/pta-builder/agent.md`), which automatically loads all shared rules, cold-start recipes, write-scope rules, and verification skills.
+> **Recommended Agent:** Select **`pta-builder`** in `/agents` (defined in `.agents/agents/pta-builder/agent.md`), which automatically loads shared engineering rules plus all private PTA rules, cold-start recipes, and verification skills.
 
 ### Strict Scope Constraints
 - Edit ONLY `inference_src/test/rust/test/post_training_analysis_by_agent.rs`. Do not modify any other file in the repository.

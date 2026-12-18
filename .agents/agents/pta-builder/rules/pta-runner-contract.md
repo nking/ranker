@@ -1,6 +1,6 @@
 ---
 trigger: always_on
-description: "PTA-builder-specific contract for the deterministic production entrypoint, PTA_* CLI env-var overrides, and persisted output-directory stdout banner."
+description: "PTA-builder-specific contract for the deterministic production entrypoint, PTA_* CLI env-var overrides, persisted output-directory stdout banner, multi-modality plots, and Stage-3 cutoff guard."
 ---
 
 # `pta-builder` Production Runner & CLI Contract
@@ -38,3 +38,7 @@ description: "PTA-builder-specific contract for the deterministic production ent
   - Summary JSON & diagnostic PNG directory (`summary_dir`, e.g., `bin/post_training_analysis_<suffix>/`)
   - Parquet metrics directory (`parquet_dir`, e.g., `bin/parquet_metrics_<suffix>/`)
 - Implement banner formatting via a pure helper (e.g., `format_output_location_banner(summary_dir: &Path, parquet_dir: &Path) -> String`) and cover it with a fast unit test asserting both paths appear in the formatted output.
+
+## 4. Multi-Modality Plotting & Stage-3 Cutoff Invariants
+- Render the full 8-PNG embedding diagnostic suite for every active representation space (`tower_embed_*` unconditionally, plus `gatv2_embed_*` whenever Stage 2 is active)—do not skip `tower_embed_*` in multi-stage runs.
+- Whenever Stage 3 is active (warm or cold-start cohorts), explicitly assert `ranker_metadata.top_k == reranker_metadata.num_candidates` before invoking Stage 3 micro-batches.

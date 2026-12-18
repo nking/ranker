@@ -1,8 +1,8 @@
 # Project Engineering Constitution
 
 This repository uses Google Antigravity's **custom agents + shared rules/skills** architecture:
-- Shared engineering standards live in `.agents/rules/*.md` and `.agents/skills/*/SKILL.md`.
-- Task-specific agents (with scoped write boundaries, tools, and private rules/skills) live in `.agents/agents/<agent-name>/agent.md`. Select an agent via `/agents` or delegate to it as a subagent.
+- Strictly cross-cutting, repo-wide standards live in `.agents/rules/*.md` (and `.agents/skills/*/SKILL.md` only once reused by 2+ independent agents).
+- Task-specific agents (with scoped write boundaries, tools, and private `rules/` & `skills/`) live in `.agents/agents/<agent-name>/`. Select an agent via `/agents` or delegate to it as a subagent.
 - Mechanical clean-room read/shell enforcement lives in `.agents/hooks.json` (backed by `.agents/clean_room_policy.json`).
 
 ## Core Architecture Paradigms (Repo-Wide)

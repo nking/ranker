@@ -1,5 +1,5 @@
 ---
-trigger: model_decision
+trigger: always_on
 description: "Apply when implementing or auditing recommender evaluation metrics, distributional shifts, inequality curves, or hypersphere geometry."
 ---
 

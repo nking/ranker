@@ -1,5 +1,5 @@
 ---
-trigger: model_decision
+trigger: always_on
 description: "Apply when defining or auditing shared output filenames, Parquet schemas, or JSON keys exchanged with compare_post_training_analysis.rs."
 ---
 
