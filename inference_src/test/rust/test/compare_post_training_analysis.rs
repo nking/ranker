@@ -3,16 +3,74 @@
 //! (`compare_post_training_analysis.rs`)
 //! ============================================================================
 //!
-//! Offline A/B evaluation harness that compares two runs produced by
-//! `post_training_analysis.rs` — a Baseline (`Run A`) and a Candidate (`Run B`) —
-//! across summary JSONs, per-entity Parquet tables, and comparison charts.
+//! USAGE (run from `inference_src/`):
+//!    to compare 2 models 'A' and 'B', for which 'A' is assumed to be the baseline,
+//!    and 'B' is the most recent
 //!
-//! Funnel-Depth Awareness (`--analysis-type`):
-//!   - `auto` (default): Reads `analysis_metadata.json` (or falls back to Parquet
-//!     filenames) and compares up to the shared funnel depth of both runs.
-//!   - `stage1`:             Primary endpoint = `retrieval_ann_<cut_k>` (e.g. @20)
-//!   - `stage1-stage2`:      Primary endpoint = `ranker_<ranker_k>` (e.g. @20)
-//!   - `stage1-stage2-stage3`: Primary endpoint = `reranker_<reranker_k>` (e.g. @5)
+//!   1. Edit the default paths & tags in `set_script_variables(...)` and run via `cargo test`:
+//!        cd inference_src
+//!        cargo test -p inference_engine --release --test compare_post_training_analysis \
+//!          compare_post_training_analysis::test_compare_two_runs -- --exact --nocapture
+//!
+//!   2. Override paths and tags at runtime via environment variables (`cargo test` consumes
+//!      CLI flags itself, so env vars are the standard way to pass parameters to `cargo test`):
+//!        cd inference_src
+//!        SUMMARY_PATH_A=path_3/post_training_analysis_q01_r03_rr01 \
+//!        PARQUET_PATH_A=path_3/parquet_metrics_q01_r03_rr01 \
+//!        SUMMARY_PATH_B=path_4/post_training_analysis_q01_r03_rr01 \
+//!        PARQUET_PATH_B=path_4/parquet_metrics_q01_r03_rr01 \
+//!        OUTPUT_DIR=bin \
+//!        TAG_A=run3 \
+//!        TAG_B=run4 \
+//!          cargo test -p inference_engine --release --test compare_post_training_analysis \
+//!          compare_post_training_analysis::test_compare_two_runs -- --exact --nocapture
+//!
+//!      Primary env vars (read inside `set_script_variables`, preferred over defaults):
+//!        - `SUMMARY_PATH_A`  (Baseline Run A summary JSON dir)
+//!        - `PARQUET_PATH_A`  (Baseline Run A per-entity Parquet dir)
+//!        - `SUMMARY_PATH_B`  (Candidate Run B summary JSON dir)
+//!        - `PARQUET_PATH_B`  (Candidate Run B per-entity Parquet dir)
+//!        - `OUTPUT_DIR`      (Parent output dir; results are written into
+//!                             `<OUTPUT_DIR>/compose_<TAG_A>_vs_<TAG_B>`, which is
+//!                             dropped and recreated on every run)
+//!        - `TAG_A`           (Baseline Run A name used in reports, charts, and output folder; default: `"A"`)
+//!        - `TAG_B`           (Candidate Run B name used in reports, charts, and output folder; default: `"B"`)
+//!
+//!      Optional env vars (normally not needed -- funnel depth is auto-detected from
+//!      `analysis_metadata.json` in `SUMMARY_PATH_A` / `SUMMARY_PATH_B`):
+//!        - `ALPHA`           (Significance threshold, default: `0.05`)
+//!        - `ANALYSIS_TYPE`   (`auto`|`Stage1`|`Stage1Stage2`|`Stage1Stage2Stage3`; default: `auto`)
+//!
+//!   3. Standalone CLI binary (if declared as a `[[bin]]` target -- CLI flags take priority
+//!      over env vars, which take priority over defaults in `set_script_variables`):
+//!        cd inference_src
+//!        cargo run -p inference_engine --release --bin compare_post_training_analysis -- \
+//!          --summary-path-a path_3/post_training_analysis_q01_r03_rr01 \
+//!          --parquet-path-a path_3/parquet_metrics_q01_r03_rr01 \
+//!          --summary-path-b path_4/post_training_analysis_q01_r03_rr01 \
+//!          --parquet-path-b path_4/parquet_metrics_q01_r03_rr01 \
+//!          --output-dir bin \
+//!          --tag-a run3 \
+//!          --tag-b run4
+//!
+//!   4. Fast hermetic unit tests only:
+//!        cd inference_src
+//!        cargo test -p inference_engine --test compare_post_training_analysis \
+//!          unit_tests -- --nocapture
+//!
+//! ============================================================================
+//!
+//! Offline A/B evaluation harness that compares two runs produced by
+//! `post_training_analysis_by_agent.rs` -- a Baseline (`tag_a`) and a Candidate
+//! (`tag_b`) -- across summary JSONs, per-entity Parquet tables, and comparison charts.
+//!
+//! Funnel-Depth Auto-Detection (`CompareAnalysisType::Auto`, default):
+//!   - Reads `analysis_metadata.json` in `summary_path_a` and `summary_path_b`
+//!     (falling back to Parquet filenames if absent) and compares up to the shared
+//!     funnel depth of both runs:
+//!       * `Stage1`:             Primary endpoint = `retrieval_ann_<cut_k>` (e.g. @20)
+//!       * `Stage1Stage2`:       Primary endpoint = `ranker_<ranker_k>` (e.g. @20)
+//!       * `Stage1Stage2Stage3`: Primary endpoint = `reranker_<reranker_k>` (e.g. @5)
 //!
 //! Execution Pipeline:
 //!   [1/4] Summary JSON Diffs: Compares scalar metrics, Lorenz curve shifts,
@@ -29,19 +87,32 @@
 //!         endpoint and hypersphere geometry.
 //!
 //! ----------------------------------------------------------------------------
-//! SUMMARY OF GENERATED OUTPUTS & FIGURES (`--output-dir`)
+//! SUMMARY OF GENERATED OUTPUTS & FIGURES (`<output_dir>/compose_<tag_a>_vs_<tag_b>`)
 //! ----------------------------------------------------------------------------
 //! JSON Reports:
 //!   - `summary_metrics.json`
 //!       * `metadata`: Resolved `analysis_type`, `primary_endpoint_tag/k`,
-//!         detected `funnel_ks`, run paths/labels, `analysis_metadata`, `alpha`.
+//!         detected `funnel_ks`, run paths/tags, `analysis_metadata`, `alpha`.
 //!       * `summary_json_comparisons`: File-by-file scalar diffs (`baseline_a`,
 //!         `candidate_b`, `abs_diff`, `rel_diff_pct`, `polarity`, `status`) and
 //!         Lorenz shift summaries.
 //!       * `paired_parquet_significance_tests`: Per-Parquet matched entity counts
-//!         plus global and tier-strat
+//!         plus global and tier-stratified paired Student's t-test and Wilcoxon
+//!         signed-rank statistics (`mean_paired_diff`, 95% CI, Cohen's `d_z`, p-values).
+//!   - `summary_conclusions.json`
+//!       * `comparison_metadata`, `best_model_by_business_goal`,
+//!         `executive_business_decision_matrix`, `business_value_scorecard`,
+//!         `executive_highlights`, confirmed improvements/regressions, and per-run
+//!         automated conclusions side-by-side.
 //!
+//! Diagnostic Figures (PNG):
+//!   - `lorenz_curve_comparison_<primary_tag>.png`
+//!   - `user_tier_stratification_<primary_tag>.png`
+//!   - `hypersphere_geometry_comparison_<twotower|gatv2>.png`
+//! ============================================================================
+
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::error::Error;
 use std::fs::{self, File};
 use std::io::BufReader;
@@ -62,7 +133,7 @@ pub mod helper {
     include!("helper.rs");
     include!("helper_users.rs");
 }
-use helper::ensure_plotters_font_registered;
+use helper::{ensure_plotters_font_registered, get_bin_dir};
 
 /// Funnel depth / model stages to compare.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,48 +183,364 @@ impl CompareAnalysisType {
             _ => CompareAnalysisType::Stage1Stage2Stage3,
         }
     }
+
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(CompareAnalysisType::Auto),
+            "stage1" | "s1" | "1" => Ok(CompareAnalysisType::Stage1),
+            "stage1stage2" | "stage1_stage2" | "stage1-stage2" | "s12" | "12" | "2" => {
+                Ok(CompareAnalysisType::Stage1Stage2)
+            }
+            "stage1stage2stage3" | "stage1_stage2_stage3" | "stage1-stage2-stage3" | "s123"
+            | "123" | "3" => Ok(CompareAnalysisType::Stage1Stage2Stage3),
+            other => Err(format!(
+                "Invalid ANALYSIS_TYPE='{}'; expected auto, Stage1|s1|1, Stage1Stage2|s12|2, or Stage1Stage2Stage3|s123|3",
+                other
+            )),
+        }
+    }
+
 }
 
-/// Command-line arguments for comparing two post-training analysis runs.
-#[derive(Parser, Debug, Clone)]
+/// Optional CLI flags parsed by `clap` when running as a standalone binary.
+/// All flags are optional; any omitted flag falls back to environment variables
+/// and then to the editable defaults inside `set_script_variables(...)`.
+#[derive(Parser, Debug, Clone, Default)]
 #[command(name = "compare-post-training-runs")]
 #[command(about = "Compares summary JSONs and runs paired t-tests & Wilcoxon signed-rank tests on Parquet outputs")]
+pub struct CliArgs {
+    /// Path to Baseline (Run A) summary JSON directory
+    #[arg(long)]
+    pub summary_path_a: Option<PathBuf>,
+
+    /// Path to Baseline (Run A) per-entity Parquet directory
+    #[arg(long)]
+    pub parquet_path_a: Option<PathBuf>,
+
+    /// Path to Candidate (Run B) summary JSON directory
+    #[arg(long)]
+    pub summary_path_b: Option<PathBuf>,
+
+    /// Path to Candidate (Run B) per-entity Parquet directory
+    #[arg(long)]
+    pub parquet_path_b: Option<PathBuf>,
+
+    /// Parent directory inside which `compose_<tag_a>_vs_<tag_b>` will be created
+    #[arg(long)]
+    pub output_dir: Option<PathBuf>,
+
+    /// Tag / readable name for Baseline Run A (default: "A")
+    #[arg(long)]
+    pub tag_a: Option<String>,
+
+    /// Tag / readable name for Candidate Run B (default: "B")
+    #[arg(long)]
+    pub tag_b: Option<String>,
+
+    /// Significance threshold alpha for paired t-test and Wilcoxon test (default: 0.05)
+    #[arg(long)]
+    pub alpha: Option<f64>,
+
+    /// Optional funnel depth override (default: auto-detected from analysis_metadata.json)
+    #[arg(long, value_enum)]
+    pub analysis_type: Option<CompareAnalysisType>,
+}
+
+/// Resolved configuration consumed by `compare_post_training_runs(...)`.
+#[derive(Debug, Clone)]
 pub struct CompareArgs {
-    /// Path to Baseline (Run A) summary_output_dir (e.g. post_training_analysis_q01_r01_rr01)
-    #[arg(long)]
     pub summary_dir_a: PathBuf,
-
-    /// Path to Baseline (Run A) parquet_output_dir (e.g. parquet_metrics_q01_r01_rr01)
-    #[arg(long)]
     pub parquet_dir_a: PathBuf,
-
-    /// Path to Candidate (Run B) summary_output_dir (e.g. post_training_analysis_q01_r01_rr02)
-    #[arg(long)]
     pub summary_dir_b: PathBuf,
-
-    /// Path to Candidate (Run B) parquet_output_dir (e.g. parquet_metrics_q01_r01_rr02)
-    #[arg(long)]
     pub parquet_dir_b: PathBuf,
-
-    /// Directory where summary_metrics.json, summary_conclusions.json, and charts will be written
-    #[arg(long)]
+    /// Bottom-most comparison output directory (`<base_output_dir>/compose_<tag_a>_vs_<tag_b>`),
+    /// dropped and recreated by `set_script_variables(...)`.
     pub output_dir: PathBuf,
-
-    /// Optional readable name for Run A (defaults to summary_dir_a folder name)
-    #[arg(long)]
-    pub label_a: Option<String>,
-
-    /// Optional readable name for Run B (defaults to summary_dir_b folder name)
-    #[arg(long)]
-    pub label_b: Option<String>,
-
-    /// Significance threshold alpha for paired t-test and Wilcoxon test
-    #[arg(long, default_value_t = 0.05)]
+    pub tag_a: String,
+    pub tag_b: String,
     pub alpha: f64,
-
-    /// Funnel depth to compare: auto, stage1, stage1-stage2, or stage1-stage2-stage3
-    #[arg(long, value_enum, default_value_t = CompareAnalysisType::Auto)]
     pub analysis_type: CompareAnalysisType,
+}
+
+/// Editable default paths and tags fed into `resolve_script_variables(...)`.
+#[derive(Debug, Clone)]
+struct ScriptDefaults {
+    summary_path_a: PathBuf,
+    parquet_path_a: PathBuf,
+    summary_path_b: PathBuf,
+    parquet_path_b: PathBuf,
+    output_dir: PathBuf,
+    tag_a: String,
+    tag_b: String,
+    alpha: f64,
+    analysis_type: CompareAnalysisType,
+}
+
+/// Validates that a run tag is non-empty and safe to embed in a single directory name
+/// (rejecting path separators or `.` / `..` segments before `remove_dir_all`).
+fn validate_run_tag(var_name: &str, raw: &str) -> Result<String, Box<dyn Error + Send + Sync>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{} must not be empty", var_name).into());
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+    {
+        return Err(format!(
+            "Invalid {}='{}': must be a single path-safe tag without '/', '\\', or '..'",
+            var_name, raw
+        )
+        .into());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves an input directory path by checking (in order):
+///   1. As-is (absolute path or relative to current working directory)
+///   2. Relative to `project_root` (handles running from `inference_src/` with repo-root paths)
+///   3. Relative to `bin_dir` (handles bare directory names inside `bin/`)
+/// Canonicalizes the matched path when found on disk; otherwise returns the original path.
+fn resolve_input_path(raw: &Path, project_root: &Path, bin_dir: Option<&Path>) -> PathBuf {
+    if raw.is_absolute() {
+        return fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    }
+    if raw.exists() {
+        return fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf());
+    }
+    let from_root = project_root.join(raw);
+    if from_root.exists() {
+        return fs::canonicalize(&from_root).unwrap_or(from_root);
+    }
+    if let Some(bdir) = bin_dir {
+        let from_bin = bdir.join(raw);
+        if from_bin.exists() {
+            return fs::canonicalize(&from_bin).unwrap_or(from_bin);
+        }
+    }
+    raw.to_path_buf()
+}
+
+/// Resolves the parent `base_output_dir` (creating it if missing), then drops and recreates
+/// the bottom-most comparison directory `<base_output_dir>/compose_<tag_a>_vs_<tag_b>` and
+/// returns its canonicalized path as `output_dir`.
+fn resolve_and_recreate_compose_output_dir(
+    raw_base_output_dir: &Path,
+    project_root: &Path,
+    tag_a: &str,
+    tag_b: &str,
+) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let base_candidate = if raw_base_output_dir.is_absolute() {
+        raw_base_output_dir.to_path_buf()
+    } else {
+        let starts_with_bin = raw_base_output_dir
+            .components()
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            == Some("bin");
+        let cwd_parent_exists = raw_base_output_dir
+            .parent()
+            .map(|p| !p.as_os_str().is_empty() && p.exists())
+            .unwrap_or(false);
+        if starts_with_bin || (!raw_base_output_dir.exists() && !cwd_parent_exists) {
+            project_root.join(raw_base_output_dir)
+        } else {
+            raw_base_output_dir.to_path_buf()
+        }
+    };
+    fs::create_dir_all(&base_candidate)?;
+
+    let leaf_dir = base_candidate.join(format!("compose_{}_vs_{}", tag_a, tag_b));
+    if leaf_dir.exists() {
+        fs::remove_dir_all(&leaf_dir)?;
+    }
+    fs::create_dir_all(&leaf_dir)?;
+    Ok(fs::canonicalize(&leaf_dir).unwrap_or(leaf_dir))
+}
+
+/// Pure helper that merges CLI flags > environment variables > `defaults`, resolves input paths,
+/// drops & recreates `<output_dir>/compose_<tag_a>_vs_<tag_b>`, and returns `CompareArgs`.
+fn resolve_script_variables<F>(
+    cli: Option<&CliArgs>,
+    defaults: &ScriptDefaults,
+    project_root: &Path,
+    bin_dir: Option<&Path>,
+    env_lookup: F,
+) -> Result<CompareArgs, Box<dyn Error + Send + Sync>>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let env_var = |key: &str| -> Option<String> {
+        env_lookup(key).and_then(|val| {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    };
+
+    let pick_path = |cli_val: Option<&PathBuf>, env_key: &str, default_val: &Path| -> PathBuf {
+        if let Some(p) = cli_val {
+            return p.clone();
+        }
+        if let Some(s) = env_var(env_key) {
+            return PathBuf::from(s);
+        }
+        default_val.to_path_buf()
+    };
+
+    let pick_string = |cli_val: Option<&String>, env_key: &str, default_val: &str| -> String {
+        if let Some(s) = cli_val {
+            return s.clone();
+        }
+        if let Some(s) = env_var(env_key) {
+            return s;
+        }
+        default_val.to_string()
+    };
+
+    let raw_summary_a = pick_path(
+        cli.and_then(|c| c.summary_path_a.as_ref()),
+        "SUMMARY_PATH_A",
+        &defaults.summary_path_a,
+    );
+    let raw_parquet_a = pick_path(
+        cli.and_then(|c| c.parquet_path_a.as_ref()),
+        "PARQUET_PATH_A",
+        &defaults.parquet_path_a,
+    );
+    let raw_summary_b = pick_path(
+        cli.and_then(|c| c.summary_path_b.as_ref()),
+        "SUMMARY_PATH_B",
+        &defaults.summary_path_b,
+    );
+    let raw_parquet_b = pick_path(
+        cli.and_then(|c| c.parquet_path_b.as_ref()),
+        "PARQUET_PATH_B",
+        &defaults.parquet_path_b,
+    );
+    let raw_base_output_dir = pick_path(
+        cli.and_then(|c| c.output_dir.as_ref()),
+        "OUTPUT_DIR",
+        &defaults.output_dir,
+    );
+
+    let raw_tag_a = pick_string(cli.and_then(|c| c.tag_a.as_ref()), "TAG_A", &defaults.tag_a);
+    let raw_tag_b = pick_string(cli.and_then(|c| c.tag_b.as_ref()), "TAG_B", &defaults.tag_b);
+    let tag_a = validate_run_tag("TAG_A", &raw_tag_a)?;
+    let tag_b = validate_run_tag("TAG_B", &raw_tag_b)?;
+    if tag_a == tag_b {
+        return Err(format!(
+            "TAG_A and TAG_B must be distinct so A vs B comparisons are unambiguous (both were '{}')",
+            tag_a
+        )
+        .into());
+    }
+
+    let alpha = if let Some(a) = cli.and_then(|c| c.alpha) {
+        a
+    } else if let Some(s) = env_var("ALPHA") {
+        s.parse::<f64>()
+            .map_err(|e| format!("Invalid ALPHA='{}': {}", s, e))?
+    } else {
+        defaults.alpha
+    };
+    if !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0) {
+        return Err(format!("Invalid alpha={}: must be finite and in (0, 1)", alpha).into());
+    }
+
+    let analysis_type = if let Some(at) = cli.and_then(|c| c.analysis_type) {
+        at
+    } else if let Some(s) = env_var("ANALYSIS_TYPE") {
+        CompareAnalysisType::parse_cli(&s)?
+    } else {
+        defaults.analysis_type
+    };
+
+    let summary_path_a = resolve_input_path(&raw_summary_a, project_root, bin_dir);
+    let parquet_path_a = resolve_input_path(&raw_parquet_a, project_root, bin_dir);
+    let summary_path_b = resolve_input_path(&raw_summary_b, project_root, bin_dir);
+    let parquet_path_b = resolve_input_path(&raw_parquet_b, project_root, bin_dir);
+    let output_dir = resolve_and_recreate_compose_output_dir(
+        &raw_base_output_dir,
+        project_root,
+        &tag_a,
+        &tag_b,
+    )?;
+
+    Ok(CompareArgs {
+        summary_dir_a: summary_path_a,
+        parquet_dir_a: parquet_path_a,
+        summary_dir_b: summary_path_b,
+        parquet_dir_b: parquet_path_b,
+        output_dir,
+        tag_a,
+        tag_b,
+        alpha,
+        analysis_type,
+    })
+}
+
+/// Single configuration entrypoint for both `cargo test` and standalone CLI execution.
+///
+/// Precedence for every primary variable (`summary_path_a`, `parquet_path_a`, `summary_path_b`,
+/// `parquet_path_b`, `output_dir`, `tag_a`, `tag_b`):
+///   1. CLI flags (`--summary-path-a`, `--parquet-path-a`, `--summary-path-b`, `--parquet-path-b`,
+///      `--output-dir`, `--tag-a`, `--tag-b`)
+///   2. Environment variables (`SUMMARY_PATH_A`, `PARQUET_PATH_A`, `SUMMARY_PATH_B`, `PARQUET_PATH_B`,
+///      `OUTPUT_DIR`, `TAG_A`, `TAG_B`)
+///   3. Editable default values below
+///
+/// Funnel depth (`Stage1` / `Stage1Stage2` / `Stage1Stage2Stage3`) is auto-detected from
+/// `analysis_metadata.json` in `summary_path_a` and `summary_path_b` (with Parquet fallback),
+/// so no build stage setting is required. Resolves input paths and drops & recreates
+/// `<output_dir>/compose_<tag_a>_vs_<tag_b>` as the active `output_dir`.
+pub fn set_script_variables(
+    cli: Option<&CliArgs>,
+) -> Result<CompareArgs, Box<dyn Error + Send + Sync>> {
+    let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
+    let bin_dir = get_bin_dir().unwrap_or_else(|| project_root.join("bin"));
+
+    // =========================================================================
+    // EDIT PRIMARY DEFAULT PATHS & TAGS HERE
+    // (Automatically overridden if passed via CLI flags or env vars)
+    // =========================================================================
+    let summary_path_a = bin_dir.join("post_training_analysis_q01_r02_rr01");
+    let parquet_path_a = bin_dir.join("parquet_metrics_q01_r02_rr01");
+    let summary_path_b = bin_dir.join("post_training_analysis_q01_r03_rr01");
+    let parquet_path_b = bin_dir.join("parquet_metrics_q01_r03_rr01");
+    let output_dir = bin_dir.clone(); // Results written to <output_dir>/compose_<tag_a>_vs_<tag_b>
+    let tag_a = "A".to_string();
+    let tag_b = "B".to_string();
+    // =========================================================================
+
+    let defaults = ScriptDefaults {
+        summary_path_a,
+        parquet_path_a,
+        summary_path_b,
+        parquet_path_b,
+        output_dir,
+        tag_a,
+        tag_b,
+        alpha: 0.05,
+        analysis_type: CompareAnalysisType::Auto,
+    };
+
+    resolve_script_variables(cli, &defaults, &project_root, Some(&bin_dir), |k| {
+        env::var(k).ok()
+    })
+}
+
+fn format_comparison_output_banner(output_dir: &Path) -> String {
+    let resolved = fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
+    format!(
+        "\n================================================================================\nMODEL COMPARISON COMPLETE — PERSISTED OUTPUT DIRECTORY\n================================================================================\noutput_dir: {}\n================================================================================",
+        resolved.display()
+    )
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -710,8 +1097,11 @@ fn parquet_allowed_for_analysis_type(fname: &str, analysis_type: CompareAnalysis
 
 /// Returns true if a JSON tag block belongs to the active `analysis_type` funnel depth.
 fn tag_allowed_for_analysis_type(tag: &str, analysis_type: CompareAnalysisType) -> bool {
-    let is_s3 = tag.starts_with("reranker_");
-    let is_s2 = tag.starts_with("ranker_") || tag.starts_with("GATv2_") || tag == "gatv2";
+    let is_s3 = tag.starts_with("reranker_") || tag.starts_with("warm_matched_reranker_");
+    let is_s2 = tag.starts_with("ranker_")
+        || tag.starts_with("warm_matched_ranker_")
+        || tag.starts_with("GATv2_")
+        || tag == "gatv2";
     match analysis_type {
         CompareAnalysisType::Stage1 => !is_s2 && !is_s3,
         CompareAnalysisType::Stage1Stage2 => !is_s3,
@@ -1663,6 +2053,10 @@ fn evaluate_business_value_scorecard(
     let f_primary_strat = format!("stratified_metrics_top_{}_{}.parquet", primary_k, primary_tag);
     let f_primary_pop = format!("popularity_bias_k_{}_{}.parquet", primary_k, primary_tag);
     let f_primary_div = format!("diversity_metrics_k_{}_{}.parquet", primary_k, primary_tag);
+    let f_primary_csm_only = format!(
+        "stratified_metrics_top_{}_{}_cold_start_movies_only.parquet",
+        primary_k, primary_tag
+    );
     let f_primary_csm = format!(
         "stratified_metrics_top_{}_{}_cold_start_movies.parquet",
         primary_k, primary_tag
@@ -1676,6 +2070,7 @@ fn evaluate_business_value_scorecard(
     let f_ret_cut = format!("stratified_metrics_top_{}_retrieval_ann_{}.parquet", ret_cut_k, ret_cut_k);
     let f_rnk_strat = format!("stratified_metrics_top_{}_ranker_{}.parquet", rnk_k, rnk_k);
     let f_div_ret = format!("diversity_metrics_k_{}_retrieval_ann_{}.parquet", ret_k, ret_k);
+    let f_csm_ret_only = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_movies_only.parquet", ret_k, ret_k);
     let f_csm_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_movies.parquet", ret_k, ret_k);
     let f_csu_ret = format!("stratified_metrics_top_{}_retrieval_ann_{}_cold_start_users.parquet", ret_k, ret_k);
 
@@ -2020,20 +2415,31 @@ fn evaluate_business_value_scorecard(
         ],
     );
 
-    if let Some(csm_prim) = parquet_stats.get(&f_primary_csm) {
+    // Prefer unblended pure cold-start-items-only Parquets when present; fall back to blended for legacy runs
+    let (csm_prim_opt, csm_prim_ctx) = if let Some(pq) = parquet_stats.get(&f_primary_csm_only) {
+        (Some(pq), format!("Cold-Start Movies (Pure-Item) {}", primary_lbl))
+    } else {
+        (parquet_stats.get(&f_primary_csm), format!("Cold-Start Movies {}", primary_lbl))
+    };
+    if let Some(csm_prim) = csm_prim_opt {
         if let Some(st) = csm_prim.global.get("ndcg_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("NDCG@{}", primary_k), st, 1.5, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&csm_prim_ctx, &format!("NDCG@{}", primary_k), st, 1.5, label_a, label_b);
         }
         if let Some(st) = csm_prim.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("Recall@{}", primary_k), st, 1.3, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&csm_prim_ctx, &format!("Recall@{}", primary_k), st, 1.3, label_a, label_b);
         }
         if let Some(st) = csm_prim.global.get("rr_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", primary_lbl), &format!("MRR@{}", primary_k), st, 1.0, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&csm_prim_ctx, &format!("MRR@{}", primary_k), st, 1.0, label_a, label_b);
         }
     }
-    if let Some(csm_ret) = parquet_stats.get(&f_csm_ret) {
+    let (csm_ret_opt, csm_ret_ctx) = if let Some(pq) = parquet_stats.get(&f_csm_ret_only) {
+        (Some(pq), format!("Cold-Start Movies (Pure-Item) {}", ret_full_lbl))
+    } else {
+        (parquet_stats.get(&f_csm_ret), format!("Cold-Start Movies {}", ret_full_lbl))
+    };
+    if let Some(csm_ret) = csm_ret_opt {
         if let Some(st) = csm_ret.global.get("recall_global") {
-            dim_cold_start.eval_parquet_stat(&format!("Cold-Start Movies {}", ret_full_lbl), &format!("Recall@{}", ret_k), st, 1.2, label_a, label_b);
+            dim_cold_start.eval_parquet_stat(&csm_ret_ctx, &format!("Recall@{}", ret_k), st, 1.2, label_a, label_b);
         }
     }
     if let Some(csu_prim) = parquet_stats.get(&f_primary_csu) {
@@ -2396,13 +2802,21 @@ pub fn synthesize_comparative_conclusions(
         if !p_name.starts_with("stratified_metrics_top_") {
             continue;
         }
-        let stage_label = if p_name.contains("cold_start_movies") {
+        let stage_label = if p_name.contains("cold_start_movies_only") {
             if p_name.contains("_reranker_") {
-                format!("COLD-START MOVIES RERANKER [{}]", p_name)
+                format!("COLD-START MOVIES (PURE ITEM) RERANKER [{}]", p_name)
             } else if p_name.contains("_ranker_") {
-                format!("COLD-START MOVIES RANKER [{}]", p_name)
+                format!("COLD-START MOVIES (PURE ITEM) RANKER [{}]", p_name)
             } else {
-                format!("COLD-START MOVIES RETRIEVER [{}]", p_name)
+                format!("COLD-START MOVIES (PURE ITEM) RETRIEVER [{}]", p_name)
+            }
+        } else if p_name.contains("cold_start_movies") {
+            if p_name.contains("_reranker_") {
+                format!("COLD-START MOVIES (BLENDED) RERANKER [{}]", p_name)
+            } else if p_name.contains("_ranker_") {
+                format!("COLD-START MOVIES (BLENDED) RANKER [{}]", p_name)
+            } else {
+                format!("COLD-START MOVIES (BLENDED) RETRIEVER [{}]", p_name)
             }
         } else if p_name.contains("cold_start_users") {
             if p_name.contains("_reranker_") {
@@ -3101,7 +3515,11 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         ("parquet_dir_b", &args.parquet_dir_b),
     ] {
         if !path.is_dir() {
-            return Err(format!("Directory for {} does not exist: {:?}", name, path).into());
+            return Err(format!(
+                "Directory for {} does not exist: {:?} (edit defaults in set_script_variables or set SUMMARY_PATH_A/PARQUET_PATH_A/SUMMARY_PATH_B/PARQUET_PATH_B)",
+                name, path
+            )
+            .into());
         }
     }
 
@@ -3115,20 +3533,8 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         &args.parquet_dir_b,
     );
 
-    let label_a = args.label_a.clone().unwrap_or_else(|| {
-        args.summary_dir_a
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Model_A")
-            .to_string()
-    });
-    let label_b = args.label_b.clone().unwrap_or_else(|| {
-        args.summary_dir_b
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Model_B")
-            .to_string()
-    });
+    let label_a = args.tag_a.clone();
+    let label_b = args.tag_b.clone();
 
     println!(
         "[1/4] Comparing JSON summaries ({:?}): {} vs {}...",
@@ -3242,11 +3648,14 @@ pub fn compare_post_training_runs(args: &CompareArgs) -> Result<(), Box<dyn Erro
         }
     }
 
+    println!("{}", format_comparison_output_banner(&args.output_dir));
+
     Ok(())
 }
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args = CompareArgs::parse();
+    let cli = CliArgs::parse();
+    let args = set_script_variables(Some(&cli))?;
     compare_post_training_runs(&args)
 }
 
@@ -3254,64 +3663,22 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 mod compare_post_training_analysis {
     use super::*;
 
-    fn run_suffix(
-        analysis_type: CompareAnalysisType,
-        q_ver: usize,
-        r_ver: usize,
-        rr_ver: usize,
-    ) -> String {
-        match analysis_type {
-            CompareAnalysisType::Stage1 => format!("q{:02}", q_ver),
-            CompareAnalysisType::Stage1Stage2 | CompareAnalysisType::Auto => {
-                format!("q{:02}_r{:02}", q_ver, r_ver)
-            }
-            CompareAnalysisType::Stage1Stage2Stage3 => {
-                format!("q{:02}_r{:02}_rr{:02}", q_ver, r_ver, rr_ver)
-            }
-        }
-    }
-
     #[test]
     fn test_compare_two_runs() -> Result<(), Box<dyn Error + Send + Sync>> {
-        // EDIT HERE AS NEEDED
-        let analysis_type = CompareAnalysisType::Stage1Stage2;
-        let (q_ver_a, r_ver_a, rr_ver_a): (usize, usize, usize) = (1, 2, 1);
-        let (q_ver_b, r_ver_b, rr_ver_b): (usize, usize, usize) = (1, 3, 1);
+        let args = set_script_variables(None)?;
 
-        let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
-        let base_dir_a = project_root.join("TMP10");
-        let base_dir_b = project_root.join("TMP11");
+        println!("tag_a:          {}", args.tag_a);
+        println!("tag_b:          {}", args.tag_b);
+        println!("summary_path_a: {:?}", args.summary_dir_a);
+        println!("parquet_path_a: {:?}", args.parquet_dir_a);
+        println!("summary_path_b: {:?}", args.summary_dir_b);
+        println!("parquet_path_b: {:?}", args.parquet_dir_b);
+        println!("output_dir:     {:?}", args.output_dir);
 
-        let suffix_a = run_suffix(analysis_type, q_ver_a, r_ver_a, rr_ver_a);
-        let suffix_b = run_suffix(analysis_type, q_ver_b, r_ver_b, rr_ver_b);
+        compare_post_training_runs(&args)?;
 
-        let target_dir = project_root.join("bin");
-        let output_dir = target_dir.join(format!("comparison_{}_vs_{}", suffix_a, suffix_b));
-        println!("output_dir: {:?}", output_dir);
-
-        let args = CompareArgs {
-            summary_dir_a: base_dir_a.join(format!("post_training_analysis_{}", suffix_a)),
-            parquet_dir_a: base_dir_a.join(format!("parquet_metrics_{}", suffix_a)),
-            summary_dir_b: base_dir_b.join(format!("post_training_analysis_{}", suffix_b)),
-            parquet_dir_b: base_dir_b.join(format!("parquet_metrics_{}", suffix_b)),
-            output_dir: output_dir.clone(),
-            label_a: Some(suffix_a),
-            label_b: Some(suffix_b),
-            alpha: 0.05,
-            analysis_type,
-        };
-
-        if args.summary_dir_a.is_dir() && args.summary_dir_b.is_dir() {
-            compare_post_training_runs(&args)?;
-        } else {
-            panic!(
-                "Skipping test_compare_two_runs: {:?} or {:?} not yet generated.",
-                args.summary_dir_a, args.summary_dir_b
-            );
-        }
-
-        let conclusions_path = output_dir.join("summary_conclusions.json");
-        let metrics_path = output_dir.join("summary_metrics.json");
+        let conclusions_path = args.output_dir.join("summary_conclusions.json");
+        let metrics_path = args.output_dir.join("summary_metrics.json");
         assert!(conclusions_path.is_file(), "summary_conclusions.json should exist");
         assert!(metrics_path.is_file(), "summary_metrics.json should exist");
 
@@ -3332,22 +3699,25 @@ mod compare_post_training_analysis {
         let q_ver_b: usize = 2;
         let r_ver_b: usize = 2;
 
+        let tag_a = format!("q{:02}_r{:02}", q_ver_a, r_ver_a);
+        let tag_b = format!("q{:02}_r{:02}", q_ver_b, r_ver_b);
+
         let project_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../");
         let base_dir = project_root.join("inference_src/test/rust/resources/post_training_comparison_test");
         let target_dir = project_root.join("inference_src/main/rust/target/debug");
-        let output_dir = target_dir.join(format!(
-            "comparison_q{:02}_r{:02}_vs_q{:02}_r{:02}",
-            q_ver_a, r_ver_a, q_ver_b, r_ver_b
-        ));
+        let output_dir = target_dir.join(format!("compose_{}_vs_{}", tag_a, tag_b));
+        if output_dir.exists() {
+            fs::remove_dir_all(&output_dir)?;
+        }
 
         let args = CompareArgs {
-            summary_dir_a: base_dir.join(format!("post_training_analysis_q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            parquet_dir_a: base_dir.join(format!("parquet_metrics_q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            summary_dir_b: base_dir.join(format!("post_training_analysis_q{:02}_r{:02}", q_ver_b, r_ver_b)),
-            parquet_dir_b: base_dir.join(format!("parquet_metrics_q{:02}_r{:02}", q_ver_b, r_ver_b)),
+            summary_dir_a: base_dir.join(format!("post_training_analysis_{}", tag_a)),
+            parquet_dir_a: base_dir.join(format!("parquet_metrics_{}", tag_a)),
+            summary_dir_b: base_dir.join(format!("post_training_analysis_{}", tag_b)),
+            parquet_dir_b: base_dir.join(format!("parquet_metrics_{}", tag_b)),
             output_dir: output_dir.clone(),
-            label_a: Some(format!("q{:02}_r{:02}", q_ver_a, r_ver_a)),
-            label_b: Some(format!("q{:02}_r{:02}", q_ver_b, r_ver_b)),
+            tag_a,
+            tag_b,
             alpha: 0.05,
             analysis_type: CompareAnalysisType::Auto,
         };
@@ -3381,5 +3751,185 @@ mod compare_post_training_analysis {
         );
 
         Ok(())
+    }
+
+    mod unit_tests {
+        use super::*;
+
+        fn make_temp_root(tag: &str) -> PathBuf {
+            let dir = env::temp_dir().join(format!(
+                "compare_pta_unit_{}_{}",
+                tag,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).expect("create temp test root");
+            dir
+        }
+
+        #[test]
+        fn test_parse_cli_stage_aliases() {
+            assert_eq!(CompareAnalysisType::parse_cli("auto"), Ok(CompareAnalysisType::Auto));
+            assert_eq!(CompareAnalysisType::parse_cli("s1"), Ok(CompareAnalysisType::Stage1));
+            assert_eq!(CompareAnalysisType::parse_cli("stage1-stage2"), Ok(CompareAnalysisType::Stage1Stage2));
+            assert_eq!(CompareAnalysisType::parse_cli("S123"), Ok(CompareAnalysisType::Stage1Stage2Stage3));
+            assert!(CompareAnalysisType::parse_cli("invalid_stage").is_err());
+        }
+
+        #[test]
+        fn test_tag_allowed_filters_warm_matched_downstream_tags() {
+            assert!(!tag_allowed_for_analysis_type("warm_matched_ranker_20_cold_start_users", CompareAnalysisType::Stage1));
+            assert!(!tag_allowed_for_analysis_type("warm_matched_reranker_5_cold_start_movies_only", CompareAnalysisType::Stage1Stage2));
+            assert!(tag_allowed_for_analysis_type("warm_matched_retrieval_ann_100_cold_start_users", CompareAnalysisType::Stage1));
+            assert!(tag_allowed_for_analysis_type("warm_matched_reranker_5_cold_start_movies_only", CompareAnalysisType::Stage1Stage2Stage3));
+        }
+
+        #[test]
+        fn test_resolve_script_variables_tags_precedence_and_recreate_compose_dir() {
+            let root = make_temp_root("tags_precedence");
+            let bin_dir = root.join("bin");
+            let p3_sum = root.join("path_3/post_training_analysis_q01_r03_rr01");
+            let p3_pq = root.join("path_3/parquet_metrics_q01_r03_rr01");
+            let p4_sum = root.join("path_4/post_training_analysis_q01_r03_rr01");
+            let p4_pq = root.join("path_4/parquet_metrics_q01_r03_rr01");
+            let def_sum = bin_dir.join("default_sum");
+            let def_pq = bin_dir.join("default_pq");
+            for d in [&p3_sum, &p3_pq, &p4_sum, &p4_pq, &def_sum, &def_pq] {
+                fs::create_dir_all(d).unwrap();
+            }
+
+            // Plant a stale file inside compose_A_vs_B and a sibling file inside parent bin_dir
+            let stale_leaf = bin_dir.join("compose_A_vs_B");
+            fs::create_dir_all(&stale_leaf).unwrap();
+            let stale_file = stale_leaf.join("stale.txt");
+            let sibling_file = bin_dir.join("keep_me.txt");
+            fs::write(&stale_file, b"old").unwrap();
+            fs::write(&sibling_file, b"keep").unwrap();
+
+            let defaults = ScriptDefaults {
+                summary_path_a: def_sum.clone(),
+                parquet_path_a: def_pq.clone(),
+                summary_path_b: def_sum.clone(),
+                parquet_path_b: def_pq.clone(),
+                output_dir: bin_dir.clone(),
+                tag_a: "A".to_string(),
+                tag_b: "B".to_string(),
+                alpha: 0.05,
+                analysis_type: CompareAnalysisType::Auto,
+            };
+
+            // 1. Defaults use tag_a="A", tag_b="B", drop & recreate <output_dir>/compose_A_vs_B,
+            //    and leave sibling files in parent output_dir intact
+            let res_def = resolve_script_variables(None, &defaults, &root, Some(&bin_dir), |_| None)
+                .expect("defaults resolve");
+            assert_eq!(res_def.tag_a, "A");
+            assert_eq!(res_def.tag_b, "B");
+            assert_eq!(res_def.analysis_type, CompareAnalysisType::Auto);
+            assert_eq!(res_def.output_dir, fs::canonicalize(bin_dir.join("compose_A_vs_B")).unwrap());
+            assert!(res_def.output_dir.is_dir());
+            assert!(!stale_file.exists(), "stale file inside compose_A_vs_B must be removed on recreate");
+            assert!(sibling_file.exists(), "sibling files in parent output_dir must not be deleted");
+
+            // 2. Env vars override defaults (including TAG_A, TAG_B, OUTPUT_DIR)
+            let res_env = resolve_script_variables(
+                None,
+                &defaults,
+                &root,
+                Some(&bin_dir),
+                |k| match k {
+                    "SUMMARY_PATH_A" => Some("path_3/post_training_analysis_q01_r03_rr01".to_string()),
+                    "PARQUET_PATH_A" => Some("path_3/parquet_metrics_q01_r03_rr01".to_string()),
+                    "SUMMARY_PATH_B" => Some("path_4/post_training_analysis_q01_r03_rr01".to_string()),
+                    "PARQUET_PATH_B" => Some("path_4/parquet_metrics_q01_r03_rr01".to_string()),
+                    "OUTPUT_DIR" => Some("bin/env_out".to_string()),
+                    "TAG_A" => Some("run3".to_string()),
+                    "TAG_B" => Some("run4".to_string()),
+                    _ => None,
+                },
+            )
+            .expect("env overrides resolve");
+            assert_eq!(res_env.summary_dir_a, fs::canonicalize(&p3_sum).unwrap());
+            assert_eq!(res_env.parquet_dir_a, fs::canonicalize(&p3_pq).unwrap());
+            assert_eq!(res_env.summary_dir_b, fs::canonicalize(&p4_sum).unwrap());
+            assert_eq!(res_env.parquet_dir_b, fs::canonicalize(&p4_pq).unwrap());
+            assert_eq!(res_env.tag_a, "run3");
+            assert_eq!(res_env.tag_b, "run4");
+            assert_eq!(
+                res_env.output_dir,
+                fs::canonicalize(root.join("bin/env_out/compose_run3_vs_run4")).unwrap()
+            );
+
+            // 3. CLI flags take priority over env vars
+            let cli_out = root.join("cli_out");
+            let cli = CliArgs {
+                summary_path_a: Some(p4_sum.clone()),
+                output_dir: Some(cli_out.clone()),
+                tag_a: Some("baseline_v1".to_string()),
+                tag_b: Some("cand_v2".to_string()),
+                ..CliArgs::default()
+            };
+            let res_cli = resolve_script_variables(
+                Some(&cli),
+                &defaults,
+                &root,
+                Some(&bin_dir),
+                |k| match k {
+                    "SUMMARY_PATH_A" => Some("path_3/post_training_analysis_q01_r03_rr01".to_string()),
+                    "OUTPUT_DIR" => Some("bin/env_out".to_string()),
+                    "TAG_A" => Some("run3".to_string()),
+                    "TAG_B" => Some("run4".to_string()),
+                    _ => None,
+                },
+            )
+            .expect("cli overrides env");
+            assert_eq!(res_cli.summary_dir_a, fs::canonicalize(&p4_sum).unwrap());
+            assert_eq!(res_cli.tag_a, "baseline_v1");
+            assert_eq!(res_cli.tag_b, "cand_v2");
+            assert_eq!(
+                res_cli.output_dir,
+                fs::canonicalize(cli_out.join("compose_baseline_v1_vs_cand_v2")).unwrap()
+            );
+
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_validate_run_tag_rejects_unsafe_or_identical_tags() {
+            assert!(validate_run_tag("TAG_A", "").is_err());
+            assert!(validate_run_tag("TAG_A", "..").is_err());
+            assert!(validate_run_tag("TAG_A", "../escape").is_err());
+            assert!(validate_run_tag("TAG_A", "a/b").is_err());
+            assert_eq!(validate_run_tag("TAG_A", " run_3 ").unwrap(), "run_3");
+
+            let root = make_temp_root("dup_tags");
+            let defaults = ScriptDefaults {
+                summary_path_a: root.clone(),
+                parquet_path_a: root.clone(),
+                summary_path_b: root.clone(),
+                parquet_path_b: root.clone(),
+                output_dir: root.clone(),
+                tag_a: "same".to_string(),
+                tag_b: "same".to_string(),
+                alpha: 0.05,
+                analysis_type: CompareAnalysisType::Auto,
+            };
+            let err = resolve_script_variables(None, &defaults, &root, None, |_| None)
+                .expect_err("identical TAG_A and TAG_B must return an error");
+            assert!(err.to_string().contains("must be distinct"));
+            let _ = fs::remove_dir_all(&root);
+        }
+
+        #[test]
+        fn test_output_banner_contains_canonical_output_dir() {
+            let root = make_temp_root("banner");
+            let banner = format_comparison_output_banner(&root);
+            let canonical = fs::canonicalize(&root).unwrap();
+            assert!(
+                banner.contains(&canonical.display().to_string()),
+                "Banner must contain canonical output_dir, got:\n{}",
+                banner
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }
