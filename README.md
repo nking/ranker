@@ -3,23 +3,30 @@
 project to create a ranker model for the Stage 2
 in a 3 part recommendation system.  Part 1 is
 the Two-tower bi-encoder + Scann or USearch for retrieval.
-part 2 is the ranker (list-wise cross-encoder) in this project.
-part 3 is the reranker (fine-tuned pretrained list-wise cross-encoder).
+Part 2 is the ranker (list-wise cross-encoder) in this project.
+Part 3 is the reranker (fine-tuned pretrained list-wise cross-encoder).
 
 This project creates and trains a ranker from the Jax AI Stack + Rax.
 It has a few options for MLOps training pipelines including a kubeflow
 pipeline, an xmanager pipeline, and a bash/python pipeline for use on Kaggle GPUs.
 
 The project also has 
-export_src: a python tree for exporting the trained model checkpoint into a 
-tensorflow saved model
-inference_src: a rust tree for end-to-end inference.
 
-Added recently are files to run Antigravity sub-agents, one to create the
+export_src: 
+
+a python tree for exporting the trained model checkpoint into a 
+tensorflow saved model
+
+inference_src: 
+
+a rust tree for end-to-end inference.
+
+Added recently are files to run Antigravity agents, one specifically to create the
 post training analysis script.   The idea was to learn how to write an
 agent that could write the equivalent of post_training_analysis.rs.
 
 The other recommender projects that this ranker is part of:
+```
 part 1 can be found at:
 https://github.com/nking/recommender_systems.git
 and
@@ -27,6 +34,7 @@ https://github.com/nking/retrieval.git
 
 part 3 can be found at:
 https://github.com/nking/reranker.git
+```
 
 A Kaggle notebook has been made to train this project's models 
 on Kaggle T4x2 GPUs:
@@ -34,13 +42,15 @@ on Kaggle T4x2 GPUs:
 and the saved checkpoint and exported saved model are present in
 this project's src/test/resource branch
 
-to initialize this project's data structures, you need to clone
+To initialize this project's data structures, you need to clone
 the recommender_systems github project in a sibling directory,
 then use the following scripts to generate data and copy it to ranker:
+```
    pre_training_data.sh
    pre_training_data_copy_to_ranker.sh
    post_training.sh
    post_training2.sh
+```
  note that those are tailored to the results from having run
  src/test/python/movie_lens_tfx/run_kaggle_pipelines.py to train a model.
 Then when have those data in this project,
@@ -53,10 +63,13 @@ The Jetbrains RustRover IDE is a great IDE to use with this
 project not only for Rust used in inference_src branch, but
 for Python (as a plugin) used in the other branches.
 
+The Google Antigravity-IDE was used for writing and running agent code..
+
 Gemini was heavily used throughout this project.
 
 --------------------------------------------------
 some details about the ranker model
+```
 
 - base layer is an instance of jraphx.nn.GATv2Conv
   which is the jraphx implementation of the
@@ -88,7 +101,9 @@ some details about the ranker model
 
     The results are useful relative to the input graph, that is, for ranking
     the candidates of the user query.
+```
 
+```
   TODO: considering a CliffordNet version, but it needs
         upstream of it, a bi-encoder that uses geometric algebra
         to make query (=user) bi-vectors and candidate (=movie) bi-vectors,
@@ -110,6 +125,7 @@ some details about the ranker model
               the prototype GraphRanker means that the geometric algebra
               cross-encoder model, like the GraphRanker GATv2 cross-encoder
               model would benefit from several times faster training with accelerators
+```
 --------------------------------------------------
 
 project directory hierarchy:
@@ -255,6 +271,7 @@ project directory hierarchy:
 
 --------------------------------------------------
 to install rust:
+
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
 
 # Source the cargo environment (makes 'cargo' available in current shell)
@@ -270,12 +287,14 @@ Note that some of the software stack requires the OS to be linux.
 The code was developed and run on amd64 architecture.  
 
 Instructions:
+```
   set up a virtual environment using conda or virtualenv
   with python version 3.12 
      e.g. conda create --name ranker_py312 python=3.12
   
   activate the virtual environment
      e.g. conda activate ranker_py312
+```
 
 Running the code:
 - there is a unittest called test_Ranker.py which is an integration
@@ -299,10 +318,12 @@ Running the code:
 For all means of running the code, these are the first steps
 
 (1) generate the data:  
+```
     The data are only present as DVC commits because some are
     large files.  The files can be recreated following notes
     in src/test/resources/README.txt
     TODO: reconsider committing them in this project
+```
 
 (2) install the dependencies:  
     see scripts/init_ranker_venv.sh 
@@ -311,24 +332,35 @@ For all means of running the code, these are the first steps
     see https://download.docker.com and instructions
 
 (4) prepare input data from step (1) for reading by local blob storage: 
+```
     cd tmp_mounts
     sh < prep_for_tests.sh
+```
 
 (5) there are a couple of ways to start the services depending on what
     the goal is: 
 
     (a) to run test_Ranker.py or the xmanager pipeline 
+
         you can start the db services alone:
+
            docker compose --project-directory . -f deploy/compose/docker-compose-dbs.yaml up -d --build
+
         then run the tests 
+
         then when done: 
+
            docker compose down 
 
     (b) to build the container images for the dbs and the GraphRanker app:  
+
             docker compose --project-directory . -f deploy/compose/docker-compose.yaml build app  
+
         or   
+
             docker compose --project-directory . -f deploy/compose/docker-compose.yaml build --no-cache app  
 
+```
     NOTE that once the app image is built, no need to rebuild the image. 
     changing parameters in the docker-compose*.yaml can be run with: 
        docker compose up -d 
@@ -337,14 +369,19 @@ For all means of running the code, these are the first steps
     if have trouble cleaning up networks use 
        docker compose down 
        docker compose up -d 
+```
 
     (3) after testing the cpu image, one can build the gpu image (or
         build it grom start and tes with it)
+```
         to build the container images for the dbs and the GPU GraphRanker app:  
             docker compose --project-directory . -f deploy/compose/docker-compose-gpus.yaml build app  
         to check that needed libraries were loaded:
             docker run --rm --gpus all --entrypoint python3 ranker-app-gpu:local -c 'import jax; print("Platform:", jax.lib.xla_bridge.get_backend().platform); import nvidia.cusparse; print("cuSPARSE loaded successfully!")'
             docker run --rm --entrypoint python3 ranker-app-gpu:local -c "
+```
+
+```
 try:
     import nvidia.cusparse
     import nvidia.cublas
@@ -352,7 +389,7 @@ try:
     print('SUCCESS: All NVIDIA math libraries and JAX are successfully installed in the image!')
 except ImportError as e:
     print('FAILED: Missing libraries:', e)
-"
+```
 
 -----------------------------------------------------------------------
 Running Unit Tests:
@@ -377,13 +414,18 @@ Running Unit Tests:
 
 -----------------------------------------------------------------------
 Running xmanager launcher:
+
 - activate the xmanager venv
       to create: follow steps in scripts/init_xmanager_venv.sh
+
 - make sure the data are built and container images are built, following
   instructions above
+
 - cd to project base directory (this directory) 
+
 - bring up the db services with:  
       docker compose --project-directory . -f deploy/compose/docker-compose-dbs.yaml up -d 
+
   cd orchestration/xmanager  
       xmanager launch launcher_pipeline.py -- --xm_db_yaml_config_path=db_config.yaml  
 
@@ -401,10 +443,13 @@ Running xmanager launcher:
 Running k8s/kind/KFP scripts:
 
 - cd to project's base directory (this directory)
+
 - make sure the db service images and the app image are built
   and that the main app image is tagged. by default ranker should be tagged latest
   but if not:  
+
   docker build -t ranker-app:local -f Dockerfile_cpu .  
+
 - cd orchestration/k8s 
 
   ./run_app.sh  
@@ -419,22 +464,27 @@ Running k8s/kind/KFP scripts:
   python3 run_app_trainer_kfp.sh  
 
 ---------------------------------------------------------------------------------------
-Training the model after training the TowTowerDNN in recommender_systems github project
+Training the model after training the TwoTowerDNN in recommender_systems github project
 ---------------------------------------------------------------------------------------
 (1) train on kaggle using the notebook
     https://www.kaggle.com/code/nicholeasuniquename/ranker-cross-encoder-w-gatv2/
     download outputs to a local directory an upzip them
+
 (2) view plotting curves
     edit export_src/test/python/movie_lens_ranker_export/test_plot_training_curves.py
     for the local trained directory
     note that you'll have to a conda environment with tf activated.
     run the script and it will produce the train, val, test pngs for a first
     look at the model fits.
+
 (3)  if the model looks good, export it to ./bin/savedmodels/1
      edit for input path and run export_src/test/python/movie_lens_ranker_export/test_export.py
+
 (4)  copy the directory  ./bin/savedmodels/1 recursively to
       src/test/resources/model_repositories/saved_model_formats/cross-encoder/graph-ranker/<next_version_number>
+
 (5) run post training analysis
+```
     use the deploy/compose scripts to serve the models:
         docker compose --project-directory . -f deploy/compose/docker-compose-TFS.yaml up -d
         docker compose --project-directory . -f deploy/compose/docker-compose-TFS-candidate.yaml up -d
@@ -442,10 +492,13 @@ Training the model after training the TowTowerDNN in recommender_systems github 
     edit r_ver in method test_analysis of inference_src/test/rust/test/post_training_analysis.rs
     and run that script
     output will be to directory ./bin/post_training_analysis_q01_r0<your_version_number>
+```
 (6) to compare to a previous model,
      edit the version variables at the top of method test_compare_two_runs
         is inference_src/test/rust/test/compare_post_training_analysis.rs
+
 (7) write the inputs needed for reranker model:
+```
     modify r_ver in the new method of the impl of Harness in script
     inference_src/test/rust/test/write_reranker_parquet.rs
     and run the script.
@@ -453,11 +506,14 @@ Training the model after training the TowTowerDNN in recommender_systems github 
     then edit ./copy_to_reranker.sh for VER variable and run ./copy_to_reranker.sh
     to copy those files to the reranker directory
     (assuming that reranker is located ../reranker, that is, next to this directory)
+```
 
 -----------------------------------------------------------------------
 Building the rust py03 bindings reranker prompt wheel
 -----------------------------------------------------
+
    for use here in inference and in project reranker
+
    for training to keep the prompt processing the
    same for train and inference.
 
@@ -487,14 +543,17 @@ to build the wheel on your computer:
         rm -f ../../reranker/wheels/reranker_prompt-*.whl
         cp target/wheels/reranker_prompt-*manylinux*.whl ../../reranker/wheels/
 
+```
    To update the reranker conda install so it will have the wheel too:
    conda deactivate
    cd ../../reranker
    # With your `reranker` conda env activated:
    conda activate reranker
    python -m pip install --force-reinstall --no-deps wheels/reranker_prompt-*.whl
+```
 
    # Verify the import and check where it loaded from
+```
    python -c "import reranker_prompt; print(reranker_prompt.__file__, reranker_prompt.RerankerPromptFormatter.candidate_labels(5))"
 
    the result will be:
@@ -503,3 +562,4 @@ to build the wheel on your computer:
    subsequent re-builds of the wheel and copies to reranker/wheels/
    can use this for the reinstall in the conda environment in the reranker directory:
        pip install --force-reinstall --no-deps -e .
+```
