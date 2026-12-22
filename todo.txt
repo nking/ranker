@@ -19,6 +19,9 @@
   api_tools = toolset.get_tools()
   - also consider example of config for ADK McpToolset
 
+- consider adding an MCP Server wrapper that allows the end-to-end
+  inference to be used as a tool
+
 - make the code for inputs to monitoring:
    input data
    input features
